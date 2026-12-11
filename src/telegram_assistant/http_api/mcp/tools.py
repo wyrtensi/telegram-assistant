@@ -22,14 +22,20 @@ from telegram_assistant.access import AccessDenied, AccessLevel
 from telegram_assistant.bots import add_bot_to_chat, bind_bot_command
 from telegram_assistant.chats import (
     SetTtlRequest,
+    decode_chat_photo_base64,
+    delete_chat,
+    delete_chat_photo,
     edit_chat_about,
     get_admin_log,
+    get_future_creator_after_leave,
     leave_chat,
     parse_ttl,
     set_chat_archived,
+    set_chat_photo,
     set_chat_settings,
     set_chat_ttl,
     set_default_banned_rights,
+    transfer_chat_ownership,
 )
 from telegram_assistant.contacts import (
     add_contact,
@@ -95,8 +101,12 @@ from telegram_assistant.http_api.chats import (
     ChatAboutBody,
     ChatArchiveBody,
     ChatDefaultRightsBody,
+    ChatDeleteBody,
     ChatLeaveBody,
+    ChatPhotoDeleteBody,
+    ChatPhotoSetBody,
     ChatSettingsBody,
+    ChatTransferOwnershipBody,
     ChatTtlBody,
     _build_ttl_pacer,
     _chat_manage_backend_or_503,
@@ -3140,9 +3150,10 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         join_to_send: bool | None = None,
         join_request: bool | None = None,
         forum_enabled: bool | None = None,
+        view_forum_as_messages: bool | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Toggle slowmode, noforwards, pre-history, participants_hidden, antispam, join_to_send, join_request, or forum_enabled."""
+        """Toggle slowmode, noforwards, pre-history, participants_hidden, antispam, join_to_send, join_request, forum_enabled, or view_forum_as_messages."""
         request = _request(provider)
         try:
             body = ChatSettingsBody(
@@ -3160,6 +3171,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 join_to_send=join_to_send,
                 join_request=join_request,
                 forum_enabled=forum_enabled,
+                view_forum_as_messages=view_forum_as_messages,
                 dry_run=dry_run,
             )
             backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
@@ -3185,6 +3197,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 join_to_send=body.join_to_send,
                 join_request=body.join_request,
                 forum_enabled=body.forum_enabled,
+                view_forum_as_messages=body.view_forum_as_messages,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
             )
@@ -4469,6 +4482,269 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 authorizer=authorizer,
             )
             return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_transfer_ownership",
+        annotations=WRITE_DESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_chats_transfer_ownership(
+        user: str | int,
+        password: str | None = None,
+        force: bool = False,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Transfer supergroup/group ownership to another user (requires force=True and 2FA password, WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = ChatTransferOwnershipBody(
+                user=user,
+                password=password,  # type: ignore[arg-type]
+                force=force,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            raw_password = (
+                body.password.get_secret_value() if body.password is not None else None
+            )
+            result = await transfer_chat_ownership(
+                resolved_chat_id,
+                body.user,
+                password=raw_password,
+                force=body.force,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_future_creator",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+    )
+    async def telegram_chats_future_creator(
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Query which member Telegram would promote to owner if the creator leaves (READ-gated)."""
+        request = _request(provider)
+        try:
+            eff_chat_id = _resolve_legacy_chat_id(
+                chat_id=chat_id, telegram_chat_id=telegram_chat_id
+            )
+            validate_chat_inspect_args(
+                chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                raw=False,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await get_future_creator_after_leave(
+                resolved_chat_id,
+                backend=backend,
+                authorizer=authorizer,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_set_photo",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_chats_set_photo(
+        photo_base64: str,
+        filename: str = "chat_photo.jpg",
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Set or replace a supergroup/group avatar photo from base64 image data (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = ChatPhotoSetBody(
+                photo_base64=photo_base64,
+                filename=filename,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            raw_bytes, clean_name = decode_chat_photo_base64(
+                body.photo_base64 or "", filename=body.filename
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await set_chat_photo(
+                resolved_chat_id,
+                photo_bytes=raw_bytes,
+                filename=clean_name,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_delete_photo",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_chats_delete_photo(
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Remove a supergroup/group avatar photo (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = ChatPhotoDeleteBody(
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await delete_chat_photo(
+                resolved_chat_id,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_delete",
+        annotations=WRITE_DESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_chats_delete(
+        force: bool = False,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Permanently delete a supergroup/channel or basic group for all members (requires force=True, WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = ChatDeleteBody(
+                force=force,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await delete_chat(
+                resolved_chat_id,
+                force=body.force,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
         except Exception as exc:
             _raise_from_exception(exc)
 

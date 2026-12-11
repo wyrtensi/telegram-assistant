@@ -14,9 +14,12 @@ escape hatch for everything left out.
 
 from __future__ import annotations
 
+import base64
+import binascii
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Protocol
 
 from pydantic import BaseModel
@@ -175,6 +178,10 @@ async def inspect_chat(
 # ---------------------------------------------------------------------------
 
 MAX_CHAT_ABOUT_LENGTH = 255
+MAX_CHAT_PHOTO_BYTES = 10 * 1024 * 1024
+ALLOWED_CHAT_PHOTO_EXTENSIONS: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".webp"}
+)
 _STANDARD_SLOWMODE_SECONDS = frozenset({0, 10, 30, 60, 300, 900, 3600})
 
 
@@ -253,6 +260,7 @@ class ChatSettingsResult(BaseModel):
     join_to_send: bool | None = None
     join_request: bool | None = None
     forum_enabled: bool | None = None
+    view_forum_as_messages: bool | None = None
     applied: list[str]
 
     def to_dict(self) -> dict[str, Any]:
@@ -333,6 +341,58 @@ class AdminLogResult(BaseModel):
         return self.model_dump(mode="json")
 
 
+class TransferOwnershipResult(BaseModel):
+    """Outcome of :func:`transfer_chat_ownership`."""
+
+    chat_id: int
+    user_ref: str | int
+    new_owner_id: int | None = None
+    new_owner_username: str | None = None
+    transferred: bool = True
+    status: str = "transferred"
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class FutureCreatorResult(BaseModel):
+    """Outcome of :func:`get_future_creator_after_leave`."""
+
+    chat_id: int
+    has_candidate: bool
+    user_id: int | None = None
+    username: str | None = None
+    first_name: str | None = None
+    last_name: str | None = None
+    is_bot: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class ChatPhotoResult(BaseModel):
+    """Outcome of :func:`set_chat_photo` or :func:`delete_chat_photo`."""
+
+    chat_id: int
+    action: str
+    filename: str | None = None
+    size_bytes: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class DeleteChatResult(BaseModel):
+    """Outcome of :func:`delete_chat`."""
+
+    chat_id: int
+    deleted: bool = True
+    status: str = "deleted"
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
 class ChatManageBackend(Protocol):
     """Telethon-facing surface for chat management WRITE/READ operations."""
 
@@ -358,6 +418,10 @@ class ChatManageBackend(Protocol):
 
     async def set_forum_enabled(self, *, chat_id: int, enabled: bool) -> None: ...
 
+    async def set_view_forum_as_messages(
+        self, *, chat_id: int, enabled: bool
+    ) -> None: ...
+
     async def set_default_banned_rights(
         self, *, chat_id: int, allowed: Mapping[str, bool]
     ) -> dict[str, Any] | None: ...
@@ -367,6 +431,22 @@ class ChatManageBackend(Protocol):
     async def get_admin_log(
         self, *, chat_id: int, query: str = "", limit: int = 50
     ) -> list[AdminLogEntry]: ...
+
+    async def transfer_ownership(
+        self, *, chat_id: int, user_ref: str | int, password: str
+    ) -> dict[str, Any]: ...
+
+    async def get_future_creator_after_leave(
+        self, *, chat_id: int
+    ) -> dict[str, Any] | None: ...
+
+    async def set_chat_photo(
+        self, *, chat_id: int, photo_bytes: bytes, filename: str
+    ) -> None: ...
+
+    async def delete_chat_photo(self, *, chat_id: int) -> None: ...
+
+    async def delete_chat(self, *, chat_id: int) -> None: ...
 
 
 async def edit_chat_about(
@@ -473,6 +553,7 @@ async def set_chat_settings(
     join_to_send: bool | None = None,
     join_request: bool | None = None,
     forum_enabled: bool | None = None,
+    view_forum_as_messages: bool | None = None,
     dry_run: bool = False,
     authorizer: Authorizer | None = None,
     resolver: EntityResolver | None = None,
@@ -486,12 +567,17 @@ async def set_chat_settings(
         ("join_to_send", join_to_send, "set_join_to_send"),
         ("join_request", join_request, "set_join_request"),
         ("forum_enabled", forum_enabled, "set_forum_enabled"),
+        (
+            "view_forum_as_messages",
+            view_forum_as_messages,
+            "set_view_forum_as_messages",
+        ),
     )
     if slowmode_seconds is None and all(val is None for _, val, _ in bool_settings):
         raise ValueError(
             "set_chat_settings requires at least one of slowmode_seconds, "
             "noforwards, hidden_prehistory, participants_hidden, antispam, "
-            "join_to_send, join_request, or forum_enabled"
+            "join_to_send, join_request, forum_enabled, or view_forum_as_messages"
         )
     if slowmode_seconds is not None:
         if isinstance(slowmode_seconds, bool) or slowmode_seconds < 0:
@@ -527,6 +613,7 @@ async def set_chat_settings(
                 "join_to_send": join_to_send,
                 "join_request": join_request,
                 "forum_enabled": forum_enabled,
+                "view_forum_as_messages": view_forum_as_messages,
             },
             planned_actions=planned,
             warnings=warnings,
@@ -556,6 +643,7 @@ async def set_chat_settings(
         join_to_send=join_to_send,
         join_request=join_request,
         forum_enabled=forum_enabled,
+        view_forum_as_messages=view_forum_as_messages,
         applied=applied,
     )
 
@@ -722,25 +810,324 @@ async def get_admin_log(
     )
 
 
+def _validate_photo_filename(filename: str) -> str:
+    clean_name = Path(filename).name.strip()
+    if not clean_name:
+        raise ValueError("photo filename must not be empty")
+    ext = Path(clean_name).suffix.lower()
+    if ext not in ALLOWED_CHAT_PHOTO_EXTENSIONS:
+        raise ValueError(
+            f"photo must be an image with one of extensions "
+            f"{sorted(ALLOWED_CHAT_PHOTO_EXTENSIONS)}, got {ext or '(none)'}"
+        )
+    return clean_name
+
+
+def decode_chat_photo_base64(
+    photo_base64: str, *, filename: str = "chat_photo.jpg"
+) -> tuple[bytes, str]:
+    """Decode and validate a base64-encoded chat photo payload for remote surfaces."""
+    if not isinstance(photo_base64, str) or not photo_base64.strip():
+        raise ValueError("photo_base64 must be a non-empty base64 string")
+    clean_name = _validate_photo_filename(filename)
+    try:
+        raw = base64.b64decode(photo_base64.strip(), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("photo_base64 is not valid base64") from exc
+    if not raw:
+        raise ValueError("decoded photo payload must not be empty")
+    if len(raw) > MAX_CHAT_PHOTO_BYTES:
+        raise ValueError(
+            f"photo size {len(raw)} bytes exceeds maximum of {MAX_CHAT_PHOTO_BYTES} bytes"
+        )
+    return raw, clean_name
+
+
+def _validate_user_ref(user_ref: str | int) -> str | int:
+    if isinstance(user_ref, bool):
+        raise ValueError("user_ref must be a username, phone, or numeric user id")
+    if isinstance(user_ref, int):
+        if user_ref <= 0:
+            raise ValueError("numeric user_ref must be a positive integer")
+        return user_ref
+    text = str(user_ref).strip()
+    if not text:
+        raise ValueError("user_ref must not be empty")
+    return text
+
+
+async def transfer_chat_ownership(
+    chat_ref: int | str,
+    user_ref: str | int,
+    *,
+    password: str | None = None,
+    force: bool = False,
+    backend: ChatManageBackend,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> TransferOwnershipResult | dict[str, Any]:
+    """Transfer supergroup/group ownership via EditChatCreatorRequest (WRITE-gated).
+
+    Never logs or returns ``password``. Real execution requires both ``force=True``
+    and a non-empty Telegram 2FA cloud password.
+    """
+    validated_user = _validate_user_ref(user_ref)
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    has_password = bool(password and password.strip())
+
+    if dry_run:
+        warnings = [
+            "ownership transfer is permanent and irreversible",
+            "requires Telegram 2FA enabled on the current owner account for at least 7 days",
+        ]
+        if not force:
+            warnings.append("force=True is required to execute ownership transfer")
+        if not has_password:
+            warnings.append("a Telegram 2FA password is required for live execution")
+        return _chat_dry_run_envelope(
+            command="chats.transfer_ownership",
+            would=f"Transfer ownership of chat {chat_id} to {validated_user}",
+            resolved={
+                "chat_id": chat_id,
+                "user_ref": validated_user,
+                "force": bool(force),
+                "password_provided": has_password,
+            },
+            planned_actions=[
+                f"verify 2FA SRP password and transfer ownership of chat {chat_id} to {validated_user}"
+            ],
+            warnings=warnings,
+        )
+
+    if not force:
+        raise ValueError(
+            "transfer_chat_ownership is irreversible and requires force=True"
+        )
+    if not has_password:
+        raise ValueError(
+            "transfer_chat_ownership requires the account Telegram 2FA password"
+        )
+
+    method = getattr(backend, "transfer_ownership", None)
+    if not callable(method):
+        raise NotImplementedError(
+            "chat manage backend does not implement transfer_ownership"
+        )
+    info = await method(
+        chat_id=chat_id,
+        user_ref=validated_user,
+        password=password or "",
+    )
+    info_dict = info if isinstance(info, Mapping) else {}
+    return TransferOwnershipResult(
+        chat_id=chat_id,
+        user_ref=validated_user,
+        new_owner_id=info_dict.get("user_id"),
+        new_owner_username=info_dict.get("username"),
+        transferred=True,
+        status="transferred",
+    )
+
+
+async def get_future_creator_after_leave(
+    chat_ref: int | str,
+    *,
+    backend: ChatManageBackend,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> FutureCreatorResult:
+    """Query which member Telegram would promote to owner if the creator leaves (READ-gated)."""
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.READ)
+
+    method = getattr(backend, "get_future_creator_after_leave", None)
+    if not callable(method):
+        raise NotImplementedError(
+            "chat manage backend does not implement get_future_creator_after_leave"
+        )
+    candidate = await method(chat_id=chat_id)
+    if not candidate:
+        return FutureCreatorResult(chat_id=chat_id, has_candidate=False)
+    return FutureCreatorResult(
+        chat_id=chat_id,
+        has_candidate=True,
+        user_id=candidate.get("user_id"),
+        username=candidate.get("username"),
+        first_name=candidate.get("first_name"),
+        last_name=candidate.get("last_name"),
+        is_bot=bool(candidate.get("is_bot", False)),
+    )
+
+
+async def set_chat_photo(
+    chat_ref: int | str,
+    *,
+    photo_path: str | Path | None = None,
+    photo_bytes: bytes | None = None,
+    filename: str | None = None,
+    backend: ChatManageBackend,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> ChatPhotoResult | dict[str, Any]:
+    """Set or replace a supergroup/group avatar photo (WRITE-gated)."""
+    if (photo_path is None) == (photo_bytes is None):
+        raise ValueError("provide exactly one of photo_path or photo_bytes")
+
+    if photo_path is not None:
+        path = Path(photo_path)
+        if not path.exists() or not path.is_file():
+            raise ValueError(f"photo file does not exist: {path}")
+        clean_name = _validate_photo_filename(filename or path.name)
+        raw = path.read_bytes()
+    else:
+        assert photo_bytes is not None
+        raw = bytes(photo_bytes)
+        clean_name = _validate_photo_filename(filename or "chat_photo.jpg")
+
+    if not raw:
+        raise ValueError("photo file must not be empty")
+    if len(raw) > MAX_CHAT_PHOTO_BYTES:
+        raise ValueError(
+            f"photo size {len(raw)} bytes exceeds maximum of {MAX_CHAT_PHOTO_BYTES} bytes"
+        )
+
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        return _chat_dry_run_envelope(
+            command="chats.set_photo",
+            would=f"Set avatar photo for chat {chat_id}",
+            resolved={
+                "chat_id": chat_id,
+                "filename": clean_name,
+                "size_bytes": len(raw),
+            },
+            planned_actions=[
+                f"upload {clean_name} ({len(raw)} bytes) and set as photo of chat {chat_id}"
+            ],
+        )
+
+    method = getattr(backend, "set_chat_photo", None)
+    if not callable(method):
+        raise NotImplementedError("chat manage backend does not implement set_chat_photo")
+    await method(chat_id=chat_id, photo_bytes=raw, filename=clean_name)
+    return ChatPhotoResult(
+        chat_id=chat_id,
+        action="set",
+        filename=clean_name,
+        size_bytes=len(raw),
+    )
+
+
+async def delete_chat_photo(
+    chat_ref: int | str,
+    *,
+    backend: ChatManageBackend,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> ChatPhotoResult | dict[str, Any]:
+    """Remove a supergroup/group avatar photo via InputChatPhotoEmpty (WRITE-gated)."""
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        return _chat_dry_run_envelope(
+            command="chats.delete_photo",
+            would=f"Delete avatar photo of chat {chat_id}",
+            resolved={"chat_id": chat_id},
+            planned_actions=[f"remove avatar photo on chat {chat_id}"],
+        )
+
+    method = getattr(backend, "delete_chat_photo", None)
+    if not callable(method):
+        raise NotImplementedError(
+            "chat manage backend does not implement delete_chat_photo"
+        )
+    await method(chat_id=chat_id)
+    return ChatPhotoResult(chat_id=chat_id, action="deleted")
+
+
+async def delete_chat(
+    chat_ref: int | str,
+    *,
+    force: bool = False,
+    backend: ChatManageBackend,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> DeleteChatResult | dict[str, Any]:
+    """Permanently delete a supergroup/channel or basic group for all members (WRITE-gated)."""
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        warnings = [
+            "deleting a chat permanently destroys the group and its entire message history for ALL participants"
+        ]
+        if not force:
+            warnings.append("force=True is required to execute chat deletion")
+        return _chat_dry_run_envelope(
+            command="chats.delete",
+            would=f"Permanently delete chat {chat_id}",
+            resolved={"chat_id": chat_id, "force": bool(force)},
+            planned_actions=[f"permanently delete chat {chat_id} for all members"],
+            warnings=warnings,
+        )
+
+    if not force:
+        raise ValueError(
+            "delete_chat permanently destroys the chat for all members and requires force=True"
+        )
+
+    method = getattr(backend, "delete_chat", None)
+    if not callable(method):
+        raise NotImplementedError("chat manage backend does not implement delete_chat")
+    await method(chat_id=chat_id)
+    return DeleteChatResult(chat_id=chat_id, deleted=True, status="deleted")
+
+
 __all__ = [
+    "ALLOWED_CHAT_PHOTO_EXTENSIONS",
     "CHAT_KINDS",
     "DEFAULT_BANNED_RIGHT_FIELDS",
     "MAX_CHAT_ABOUT_LENGTH",
+    "MAX_CHAT_PHOTO_BYTES",
     "AdminLogEntry",
     "AdminLogResult",
     "ChatArchiveResult",
     "ChatInfo",
     "ChatInspectBackend",
     "ChatManageBackend",
+    "ChatPhotoResult",
     "ChatSettingsResult",
     "DefaultBannedRightsResult",
+    "DeleteChatResult",
     "EditChatAboutResult",
+    "FutureCreatorResult",
     "LeaveChatResult",
+    "TransferOwnershipResult",
+    "decode_chat_photo_base64",
+    "delete_chat",
+    "delete_chat_photo",
     "edit_chat_about",
     "get_admin_log",
+    "get_future_creator_after_leave",
     "inspect_chat",
     "leave_chat",
     "set_chat_archived",
+    "set_chat_photo",
     "set_chat_settings",
     "set_default_banned_rights",
+    "transfer_chat_ownership",
 ]

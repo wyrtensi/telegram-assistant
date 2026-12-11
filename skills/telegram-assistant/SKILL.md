@@ -69,7 +69,7 @@ telegram-assistant health
 Commands fall into three buckets:
 
 1. **Read-only** — `profile get`, `dialogs recent`, `health`, `folders inspect`, `folders unread`, `operations status`,
-   `groups get-layout`, `topics list`, `members list`, `chats inspect`, `chats admin-log`, `invites primary`, `invites list`, `invites check`, `invites requests`, `invites importers`, `contacts list`, `watcher status`, `watcher events`. Run them
+   `groups get-layout`, `topics list`, `members list`, `chats inspect`, `chats admin-log`, `chats future-creator`, `invites primary`, `invites list`, `invites check`, `invites requests`, `invites importers`, `contacts list`, `watcher status`, `watcher events`. Run them
    immediately, no confirmation, no `--dry-run`.
 2. **State-changing, single object** — `profile set-username`, `groups create`, `groups set-layout`,
    `groups rename`, `topics create`, `topics close`, `topics open`,
@@ -82,13 +82,14 @@ Commands fall into three buckets:
    `messages react`, `messages forward`, `notifications mute`,
    `notifications unmute`, `folders add-chat`, `folders remove-chat`,
    `chats set-ttl`, `chats edit-about`, `chats leave`, `chats settings`, `chats default-rights`, `chats archive`,
+   `chats set-photo`, `chats delete-photo`,
    `operations retry`. Always:
    prepare command → run with `--dry-run` →
    show the plan and dry-run output → ask for explicit human confirmation
    **via the `AskUserQuestion` tool** → run the same command without
    `--dry-run`.
 3. **State-changing, bulk or destructive** — `groups backfill-admins`, `groups backfill-bots`, `topics bulk-create`,
-   `members bulk-add`, `members bulk-remove`, `invites delete-revoked`, `invites handle-all-requests`, `messages send` in fan-out mode
+   `members bulk-add`, `members bulk-remove`, `chats transfer-ownership`, `chats delete`, `invites delete-revoked`, `invites handle-all-requests`, `messages send` in fan-out mode
    (folder + topic name). Same flow as bucket 2, plus the plan must show how
    many objects are affected, and `members bulk-remove` must explicitly list
    every user it would touch.
@@ -178,6 +179,7 @@ not skip steps, even if the request looks obvious.
    `messages send`, `messages react`, `messages forward`,
    `notifications mute`, `notifications unmute`, `folders add-chat`,
    `folders remove-chat`, `chats set-ttl`, `chats edit-about`, `chats leave`, `chats settings`, `chats default-rights`, `chats archive`,
+   `chats set-photo`, `chats delete-photo`, `chats transfer-ownership`, `chats delete`,
    `operations retry`.
 8. Present a short plan to the human: what was found (chat id, folder,
    matched users), the full command that would run, and the relevant parts

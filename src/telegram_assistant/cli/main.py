@@ -5409,6 +5409,7 @@ def chats_settings(
     join_to_send: bool | None = typer.Option(None, "--join-to-send/--no-join-to-send", help="Require joining before sending messages."),
     join_request: bool | None = typer.Option(None, "--join-request/--no-join-request", help="Require admin approval for join requests."),
     forum_enabled: bool | None = typer.Option(None, "--forum/--no-forum", help="Enable/disable forum topics mode."),
+    view_forum_as_messages: bool | None = typer.Option(None, "--view-forum-as-messages/--view-forum-as-topics", help="Display forum supergroup as a flat message stream or topics list."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
     config_path: Path | None = typer.Option(  # noqa: B008
         None, "--config", "-c", help="Path to config.yml.", exists=False
@@ -5462,6 +5463,7 @@ def chats_settings(
                 join_to_send=join_to_send,
                 join_request=join_request,
                 forum_enabled=forum_enabled,
+                view_forum_as_messages=view_forum_as_messages,
                 dry_run=dry_run,
                 authorizer=authorizer,
             )
@@ -5747,6 +5749,401 @@ def chats_admin_log(
     except Exception as exc:
         _raise_for_access_or_entity_error(exc)
         typer.echo(f"chats admin-log failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@chats_app.command("transfer-ownership")
+def chats_transfer_ownership(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    user: str = typer.Option(..., "--user", help="Target new owner (@username, phone, or numeric user id)."),
+    password_env: str | None = typer.Option(None, "--password-env", help="Environment variable name holding the Telegram 2FA cloud password."),
+    force: bool = typer.Option(False, "--force", help="Required for live execution (ownership transfer is irreversible)."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Transfer supergroup/group ownership to another user (requires 2FA and --force, WRITE-gated)."""
+    import os
+
+    from telegram_assistant.chats import transfer_chat_ownership
+    from telegram_assistant.folders import FolderError, resolve_chat_in_folder
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    password: str | None = None
+    if password_env:
+        password = os.environ.get(password_env)
+        if not password and not dry_run:
+            typer.echo(f"environment variable {password_env!r} is not set or empty", err=True)
+            raise typer.Exit(code=2)
+    elif not dry_run and force:
+        password = typer.prompt("Telegram 2FA password", hide_input=True)
+
+    user_ref: str | int = int(user) if user.strip().isdigit() else user.strip()
+    config, manager, open_backends = _build_chat_manage_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            manage_backend, folder_backend, resolver = await open_backends()
+            if entity is not None:
+                resolved_chat_id = (await resolver.resolve(entity)).chat_id
+            elif chat_id is not None:
+                resolved_chat_id = chat_id
+            else:
+                resolved = await resolve_chat_in_folder(
+                    folder_backend,
+                    folder_name=resolved_folder_name or "",
+                    chat_name=chat_name or "",
+                    folder_id=effective_folder_id,
+                )
+                resolved_chat_id = resolved.chat_id
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await transfer_chat_ownership(
+                resolved_chat_id,
+                user_ref,
+                password=password,
+                force=force,
+                backend=manage_backend,
+                dry_run=dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"chats transfer-ownership failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@chats_app.command("future-creator")
+def chats_future_creator(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Query which member Telegram would promote to owner if the creator leaves (READ-gated)."""
+    from telegram_assistant.chats import get_future_creator_after_leave
+    from telegram_assistant.folders import FolderError, resolve_chat_in_folder
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, open_backends = _build_chat_manage_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            manage_backend, folder_backend, resolver = await open_backends()
+            if entity is not None:
+                resolved_chat_id = (await resolver.resolve(entity)).chat_id
+            elif chat_id is not None:
+                resolved_chat_id = chat_id
+            else:
+                resolved = await resolve_chat_in_folder(
+                    folder_backend,
+                    folder_name=resolved_folder_name or "",
+                    chat_name=chat_name or "",
+                    folder_id=effective_folder_id,
+                )
+                resolved_chat_id = resolved.chat_id
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await get_future_creator_after_leave(
+                resolved_chat_id,
+                backend=manage_backend,
+                authorizer=authorizer,
+            )
+            return result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"chats future-creator failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@chats_app.command("set-photo")
+def chats_set_photo(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    photo: Path = typer.Option(..., "--photo", help="Path to local image file (.jpg/.jpeg/.png/.webp, <= 10 MB).", exists=False),  # noqa: B008
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Set or replace a supergroup/group avatar photo (WRITE-gated)."""
+    from telegram_assistant.chats import set_chat_photo
+    from telegram_assistant.folders import FolderError, resolve_chat_in_folder
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, open_backends = _build_chat_manage_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            manage_backend, folder_backend, resolver = await open_backends()
+            if entity is not None:
+                resolved_chat_id = (await resolver.resolve(entity)).chat_id
+            elif chat_id is not None:
+                resolved_chat_id = chat_id
+            else:
+                resolved = await resolve_chat_in_folder(
+                    folder_backend,
+                    folder_name=resolved_folder_name or "",
+                    chat_name=chat_name or "",
+                    folder_id=effective_folder_id,
+                )
+                resolved_chat_id = resolved.chat_id
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await set_chat_photo(
+                resolved_chat_id,
+                photo_path=photo,
+                backend=manage_backend,
+                dry_run=dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"chats set-photo failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@chats_app.command("delete-photo")
+def chats_delete_photo(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Remove a supergroup/group avatar photo (WRITE-gated)."""
+    from telegram_assistant.chats import delete_chat_photo
+    from telegram_assistant.folders import FolderError, resolve_chat_in_folder
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, open_backends = _build_chat_manage_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            manage_backend, folder_backend, resolver = await open_backends()
+            if entity is not None:
+                resolved_chat_id = (await resolver.resolve(entity)).chat_id
+            elif chat_id is not None:
+                resolved_chat_id = chat_id
+            else:
+                resolved = await resolve_chat_in_folder(
+                    folder_backend,
+                    folder_name=resolved_folder_name or "",
+                    chat_name=chat_name or "",
+                    folder_id=effective_folder_id,
+                )
+                resolved_chat_id = resolved.chat_id
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await delete_chat_photo(
+                resolved_chat_id,
+                backend=manage_backend,
+                dry_run=dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"chats delete-photo failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@chats_app.command("delete")
+def chats_delete(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    force: bool = typer.Option(False, "--force", help="Required for live execution (permanently deletes the chat for all members)."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Permanently delete a supergroup/channel or basic group for all members (requires --force, WRITE-gated)."""
+    from telegram_assistant.chats import delete_chat
+    from telegram_assistant.folders import FolderError, resolve_chat_in_folder
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, open_backends = _build_chat_manage_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            manage_backend, folder_backend, resolver = await open_backends()
+            if entity is not None:
+                resolved_chat_id = (await resolver.resolve(entity)).chat_id
+            elif chat_id is not None:
+                resolved_chat_id = chat_id
+            else:
+                resolved = await resolve_chat_in_folder(
+                    folder_backend,
+                    folder_name=resolved_folder_name or "",
+                    chat_name=chat_name or "",
+                    folder_id=effective_folder_id,
+                )
+                resolved_chat_id = resolved.chat_id
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await delete_chat(
+                resolved_chat_id,
+                force=force,
+                backend=manage_backend,
+                dry_run=dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"chats delete failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(json.dumps(payload, sort_keys=True, default=str))

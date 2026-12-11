@@ -11,6 +11,7 @@ is a flag on ``Channel``, not on ``ChannelFull``, which is why
 from __future__ import annotations
 
 import inspect
+import io
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, NoReturn
@@ -742,6 +743,18 @@ class TelethonChatManageBackend:
             req = toggle_cls(channel=peer, enabled=enabled)
         await self._call_rpc(req)
 
+    async def set_view_forum_as_messages(
+        self, *, chat_id: int, enabled: bool
+    ) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        await self._call_rpc(
+            functions.channels.ToggleViewForumAsMessagesRequest(
+                channel=peer, enabled=enabled
+            )
+        )
+
     async def set_default_banned_rights(
         self, *, chat_id: int, allowed: Mapping[str, bool]
     ) -> dict[str, Any] | None:
@@ -862,6 +875,187 @@ class TelethonChatManageBackend:
                 )
             )
         return entries
+
+    async def _resolve_input_user(self, user_ref: str | int) -> tuple[Any, dict[str, Any]]:
+        from telethon.tl import types
+
+        try:
+            raw_peer = await self._client.get_input_entity(user_ref)
+        except Exception as exc:
+            self._raise_translated(exc)
+
+        kind = type(raw_peer).__name__
+        if kind == "InputPeerUser":
+            input_user: Any = types.InputUser(
+                user_id=raw_peer.user_id, access_hash=raw_peer.access_hash
+            )
+            uid = int(raw_peer.user_id)
+        elif kind == "InputUser":
+            input_user = raw_peer
+            uid = int(raw_peer.user_id)
+        else:
+            raise ValueError(
+                f"target {user_ref!r} is not a user account (resolved to {kind})"
+            )
+
+        username: str | None = None
+        is_bot = False
+        get_entity = getattr(self._client, "get_entity", None)
+        if callable(get_entity):
+            try:
+                ent = await get_entity(raw_peer)
+                username = getattr(ent, "username", None)
+                is_bot = bool(getattr(ent, "bot", False))
+            except Exception:
+                pass
+        if is_bot:
+            raise ValueError(f"cannot transfer ownership to a bot account ({user_ref!r})")
+        return input_user, {"user_id": uid, "username": username}
+
+    async def transfer_ownership(
+        self, *, chat_id: int, user_ref: str | int, password: str
+    ) -> dict[str, Any]:
+        from telethon.password import compute_check
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} does not support ownership transfer (resolved to {kind})"
+            )
+
+        input_user, user_meta = await self._resolve_input_user(user_ref)
+
+        pwd_info = await self._call_rpc(
+            functions.account.GetPasswordRequest(),
+            not_modified_markers=(),
+        )
+        if not getattr(pwd_info, "has_password", True):
+            raise ValueError(
+                "current owner account does not have Telegram 2FA cloud password enabled"
+            )
+        try:
+            srp = compute_check(pwd_info, password)
+        except Exception as exc:
+            raise ValueError("failed to compute Telegram 2FA SRP password check") from exc
+
+        edit_creator_cls = getattr(functions.messages, "EditChatCreatorRequest", None)
+        if edit_creator_cls is not None:
+            request: Any = edit_creator_cls(
+                peer=peer, user_id=input_user, password=srp
+            )
+        else:
+            legacy_cls = getattr(functions.channels, "EditCreatorRequest", None)
+            if legacy_cls is None:
+                raise RuntimeError(
+                    "installed Telethon version lacks EditChatCreatorRequest / EditCreatorRequest"
+                )
+            request = legacy_cls(channel=peer, user_id=input_user, password=srp)
+
+        try:
+            await self._call_rpc(request, not_modified_markers=())
+        except Exception as exc:
+            err_name = type(exc).__name__
+            if err_name in {"PasswordHashInvalidError", "PasswordMissingError"}:
+                raise ValueError("invalid Telegram 2FA password") from exc
+            raise
+        return user_meta
+
+    async def get_future_creator_after_leave(
+        self, *, chat_id: int
+    ) -> dict[str, Any] | None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} has no future creator candidate (resolved to {kind})"
+            )
+
+        req_cls = getattr(
+            functions.messages, "GetFutureChatCreatorAfterLeaveRequest", None
+        )
+        if req_cls is None:
+            raise RuntimeError(
+                "installed Telethon version does not support GetFutureChatCreatorAfterLeaveRequest"
+            )
+        result = await self._call_rpc(req_cls(peer=peer), not_modified_markers=())
+        if result is None or getattr(result, "id", None) is None:
+            return None
+        return {
+            "user_id": int(result.id),
+            "username": getattr(result, "username", None),
+            "first_name": getattr(result, "first_name", None),
+            "last_name": getattr(result, "last_name", None),
+            "is_bot": bool(getattr(result, "bot", False)),
+        }
+
+    async def set_chat_photo(
+        self, *, chat_id: int, photo_bytes: bytes, filename: str
+    ) -> None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} does not support setting a group photo (resolved to {kind})"
+            )
+
+        buf = io.BytesIO(photo_bytes)
+        buf.name = filename
+        try:
+            uploaded = await self._client.upload_file(buf, file_name=filename)
+        except Exception as exc:
+            self._raise_translated(exc)
+
+        photo = types.InputChatUploadedPhoto(file=uploaded)
+        if kind == "InputPeerChat":
+            request: Any = functions.messages.EditChatPhotoRequest(
+                chat_id=peer.chat_id, photo=photo
+            )
+        else:
+            request = functions.channels.EditPhotoRequest(channel=peer, photo=photo)
+        await self._call_rpc(request)
+
+    async def delete_chat_photo(self, *, chat_id: int) -> None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} does not support deleting a group photo (resolved to {kind})"
+            )
+
+        empty_photo = types.InputChatPhotoEmpty()
+        if kind == "InputPeerChat":
+            request: Any = functions.messages.EditChatPhotoRequest(
+                chat_id=peer.chat_id, photo=empty_photo
+            )
+        else:
+            request = functions.channels.EditPhotoRequest(
+                channel=peer, photo=empty_photo
+            )
+        await self._call_rpc(request)
+
+    async def delete_chat(self, *, chat_id: int) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} cannot be deleted as a group/channel (resolved to {kind})"
+            )
+
+        if kind == "InputPeerChat":
+            request: Any = functions.messages.DeleteChatRequest(chat_id=peer.chat_id)
+        else:
+            request = functions.channels.DeleteChannelRequest(channel=peer)
+        await self._call_rpc(request, not_modified_markers=())
 
 
 __all__ = [

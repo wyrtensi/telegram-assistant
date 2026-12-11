@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, SecretStr, model_validator
 
 from telegram_assistant.access import AccessDenied
 from telegram_assistant.chats import (
@@ -22,15 +22,21 @@ from telegram_assistant.chats import (
     ChatManageBackend,
     ChatTtlBackend,
     SetTtlRequest,
+    decode_chat_photo_base64,
+    delete_chat,
+    delete_chat_photo,
     edit_chat_about,
     get_admin_log,
+    get_future_creator_after_leave,
     inspect_chat,
     leave_chat,
     parse_ttl,
     set_chat_archived,
+    set_chat_photo,
     set_chat_settings,
     set_chat_ttl,
     set_default_banned_rights,
+    transfer_chat_ownership,
 )
 from telegram_assistant.folders import FolderBackend
 from telegram_assistant.http_api.access import build_authorizer, translate_access_error
@@ -203,6 +209,27 @@ class ChatSettingsBody(_ChatTargetBody):
     join_to_send: bool | None = None
     join_request: bool | None = None
     forum_enabled: bool | None = None
+    view_forum_as_messages: bool | None = None
+
+
+class ChatTransferOwnershipBody(_ChatTargetBody):
+    user: str | int
+    password: SecretStr | None = None
+    force: bool = False
+
+
+class ChatPhotoSetBody(_ChatTargetBody):
+    photo_base64: str | None = None
+    photo_path: str | None = None
+    filename: str = "chat_photo.jpg"
+
+
+class ChatPhotoDeleteBody(_ChatTargetBody):
+    pass
+
+
+class ChatDeleteBody(_ChatTargetBody):
+    force: bool = False
 
 
 class ChatDefaultRightsBody(_ChatTargetBody):
@@ -488,6 +515,7 @@ def build_router() -> APIRouter:
                 join_to_send=body.join_to_send,
                 join_request=body.join_request,
                 forum_enabled=body.forum_enabled,
+                view_forum_as_messages=body.view_forum_as_messages,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
             )
@@ -716,5 +744,239 @@ def build_router() -> APIRouter:
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
             ) from exc
         return result.to_dict()
+
+    @router.post("/chats/transfer-ownership")
+    async def chats_transfer_ownership(
+        body: ChatTransferOwnershipBody, request: Request
+    ) -> dict[str, Any]:
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        raw_password = (
+            body.password.get_secret_value() if body.password is not None else None
+        )
+        try:
+            result = await transfer_chat_ownership(
+                resolved_chat_id,
+                body.user,
+                password=raw_password,
+                force=body.force,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.get("/chats/future-creator")
+    async def chats_future_creator(
+        request: Request,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+    ) -> dict[str, Any]:
+        if (
+            chat_id is not None
+            and telegram_chat_id is not None
+            and chat_id != telegram_chat_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="provide either chat_id or telegram_chat_id, not both",
+            )
+        eff_chat_id = telegram_chat_id if telegram_chat_id is not None else chat_id
+        try:
+            validate_chat_inspect_args(
+                chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                raw=False,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=eff_chat_id,
+            chat_name=chat_name,
+            entity=entity,
+            folder_name=folder_name,
+            folder_id=folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await get_future_creator_after_leave(
+                resolved_chat_id,
+                backend=backend,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result.to_dict()
+
+    @router.post("/chats/photo")
+    async def chats_set_photo(
+        body: ChatPhotoSetBody, request: Request
+    ) -> dict[str, Any]:
+        if body.photo_path is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="HTTP server-local photo_path is not supported; pass photo_base64",
+            )
+        try:
+            raw_bytes, clean_name = decode_chat_photo_base64(
+                body.photo_base64 or "", filename=body.filename
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await set_chat_photo(
+                resolved_chat_id,
+                photo_bytes=raw_bytes,
+                filename=clean_name,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.post("/chats/photo/delete")
+    async def chats_delete_photo(
+        body: ChatPhotoDeleteBody, request: Request
+    ) -> dict[str, Any]:
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await delete_chat_photo(
+                resolved_chat_id,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.post("/chats/delete")
+    async def chats_delete(
+        body: ChatDeleteBody, request: Request
+    ) -> dict[str, Any]:
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await delete_chat(
+                resolved_chat_id,
+                force=body.force,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
 
     return router
