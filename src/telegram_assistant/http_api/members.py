@@ -44,6 +44,7 @@ from telegram_assistant.members.service import (
     demote_member,
     promote_member,
     restrict_member,
+    set_member_rank,
     unban_member,
 )
 from telegram_assistant.messages.pacing import Pacer
@@ -120,6 +121,13 @@ class MemberPromoteBody(_MemberModerationBaseBody):
     add_admins: bool = False
     anonymous: bool = False
     other: bool = True
+    post_stories: bool = False
+    edit_stories: bool = False
+    delete_stories: bool = False
+    manage_direct_messages: bool = False
+    manage_ranks: bool = False
+    manage_linked_peers: bool = False
+    manage_welcome_messages: bool = False
     rank: str = "admin"
 
 
@@ -138,11 +146,30 @@ class MemberRestrictBody(_MemberModerationBaseBody):
     send_inline: bool = True
     embed_links: bool = True
     send_polls: bool = True
+    change_info: bool = False
+    invite_users: bool = False
+    pin_messages: bool = False
+    manage_topics: bool = False
+    send_photos: bool = False
+    send_videos: bool = False
+    send_roundvideos: bool = False
+    send_audios: bool = False
+    send_voices: bool = False
+    send_docs: bool = False
+    send_plain: bool = False
+    edit_rank: bool = False
+    send_reactions: bool = False
+    manage_linked_peers: bool = False
     force: bool = False
 
 
 class MemberUnbanBody(_MemberModerationBaseBody):
     pass
+
+
+class MemberSetRankBody(_MemberModerationBaseBody):
+    rank: str = ""
+    force: bool = False
 
 
 class BulkMemberRemoveItemBody(BaseModel):
@@ -630,6 +657,20 @@ def build_router() -> APIRouter:
                 send_inline=body.send_inline,
                 embed_links=body.embed_links,
                 send_polls=body.send_polls,
+                change_info=body.change_info,
+                invite_users=body.invite_users,
+                pin_messages=body.pin_messages,
+                manage_topics=body.manage_topics,
+                send_photos=body.send_photos,
+                send_videos=body.send_videos,
+                send_roundvideos=body.send_roundvideos,
+                send_audios=body.send_audios,
+                send_voices=body.send_voices,
+                send_docs=body.send_docs,
+                send_plain=body.send_plain,
+                edit_rank=body.edit_rank,
+                send_reactions=body.send_reactions,
+                manage_linked_peers=body.manage_linked_peers,
                 dry_run=body.dry_run,
                 protected_users=protected,
                 force=body.force,
@@ -735,6 +776,13 @@ def build_router() -> APIRouter:
                 add_admins=body.add_admins,
                 anonymous=body.anonymous,
                 other=body.other,
+                post_stories=body.post_stories,
+                edit_stories=body.edit_stories,
+                delete_stories=body.delete_stories,
+                manage_direct_messages=body.manage_direct_messages,
+                manage_ranks=body.manage_ranks,
+                manage_linked_peers=body.manage_linked_peers,
+                manage_welcome_messages=body.manage_welcome_messages,
                 rank=body.rank,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
@@ -743,6 +791,67 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result.to_dict()
+
+    @router.post("/members/set-rank")
+    async def set_rank(body: MemberSetRankBody, request: Request) -> dict[str, Any]:
+        backend = _member_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        config = getattr(request.app.state, "config", None)
+        rate_gate = getattr(request.app.state, "rate_gate_store", None)
+        account_id = getattr(config, "account_id", None) if config is not None else None
+        protected = (
+            protected_user_set(
+                config=config.telegram,
+                plugins=getattr(request.app.state, "plugin_registry", None),
+            )
+            if config is not None and getattr(config, "telegram", None) is not None
+            else set()
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await set_member_rank(
+                backend=backend,
+                chat_id=resolved_chat_id,
+                user=body.user,
+                rank=body.rank,
+                dry_run=body.dry_run,
+                protected_users=protected,
+                force=body.force,
+                authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except ProtectedAccountError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "protected_accounts",
+                    "message": str(exc),
+                    "users": [body.user],
+                },
+            ) from exc
         except (BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None

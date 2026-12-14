@@ -19,6 +19,7 @@ from typing import Any
 
 from telegram_assistant.members.listing import MemberListResult, Participant
 from telegram_assistant.members.service import (
+    BasicGroupUnsupportedError,
     MemberAlreadyPresentError,
     MemberNotPresentError,
     MemberPrivacyError,
@@ -128,13 +129,23 @@ class TelethonMemberBackend:
 
     async def add_member(self, *, chat_id: int, user: str) -> None:
         from telethon.tl.functions.channels import InviteToChannelRequest
+        from telethon.tl.functions.messages import AddChatUserRequest
 
         try:
             channel = await self._client.get_input_entity(chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
-            result = await self._client(
-                InviteToChannelRequest(channel=channel, users=[member])
-            )
+            if type(channel).__name__ == "InputPeerChat":
+                result = await self._client(
+                    AddChatUserRequest(
+                        chat_id=channel.chat_id,
+                        user_id=member,
+                        fwd_limit=50,
+                    )
+                )
+            else:
+                result = await self._client(
+                    InviteToChannelRequest(channel=channel, users=[member])
+                )
         except Exception as exc:
             raise self._classify(exc) from exc
         _check_missing_invitees(result, user=user)
@@ -157,8 +168,16 @@ class TelethonMemberBackend:
         manage_call: bool = True,
         other: bool = True,
         manage_topics: bool = True,
+        post_stories: bool = False,
+        edit_stories: bool = False,
+        delete_stories: bool = False,
+        manage_direct_messages: bool = False,
+        manage_ranks: bool = False,
+        manage_linked_peers: bool = False,
+        manage_welcome_messages: bool = False,
     ) -> None:
         from telethon.tl.functions.channels import EditAdminRequest
+        from telethon.tl.functions.messages import EditChatAdminRequest
         from telethon.tl.types import ChatAdminRights
 
         try:
@@ -166,6 +185,18 @@ class TelethonMemberBackend:
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
             raise self._classify(exc) from exc
+        if type(channel).__name__ == "InputPeerChat":
+            try:
+                await self._client(
+                    EditChatAdminRequest(
+                        chat_id=channel.chat_id,
+                        user_id=member,
+                        is_admin=True,
+                    )
+                )
+            except Exception as exc:
+                raise self._classify(exc) from exc
+            return
         rights = ChatAdminRights(
             change_info=change_info,
             post_messages=post_messages,
@@ -179,6 +210,13 @@ class TelethonMemberBackend:
             manage_call=manage_call,
             other=other,
             manage_topics=manage_topics,
+            post_stories=post_stories,
+            edit_stories=edit_stories,
+            delete_stories=delete_stories,
+            manage_direct_messages=manage_direct_messages,
+            manage_ranks=manage_ranks,
+            manage_linked_peers=manage_linked_peers,
+            manage_welcome_messages=manage_welcome_messages,
         )
         try:
             await self._client(
@@ -201,6 +239,7 @@ class TelethonMemberBackend:
     ) -> None:
         """Revoke all admin rights for ``user`` without removing them."""
         from telethon.tl.functions.channels import EditAdminRequest
+        from telethon.tl.functions.messages import EditChatAdminRequest
         from telethon.tl.types import ChatAdminRights
 
         try:
@@ -208,6 +247,18 @@ class TelethonMemberBackend:
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
             raise self._classify(exc) from exc
+        if type(channel).__name__ == "InputPeerChat":
+            try:
+                await self._client(
+                    EditChatAdminRequest(
+                        chat_id=channel.chat_id,
+                        user_id=member,
+                        is_admin=False,
+                    )
+                )
+            except Exception as exc:
+                raise self._classify(exc) from exc
+            return
         rights = ChatAdminRights(
             change_info=False,
             post_messages=False,
@@ -221,6 +272,13 @@ class TelethonMemberBackend:
             manage_call=False,
             other=False,
             manage_topics=False,
+            post_stories=False,
+            edit_stories=False,
+            delete_stories=False,
+            manage_direct_messages=False,
+            manage_ranks=False,
+            manage_linked_peers=False,
+            manage_welcome_messages=False,
         )
         try:
             await self._client(
@@ -258,6 +316,20 @@ class TelethonMemberBackend:
         send_inline: bool = True,
         embed_links: bool = True,
         send_polls: bool = True,
+        change_info: bool = False,
+        invite_users: bool = False,
+        pin_messages: bool = False,
+        manage_topics: bool = False,
+        send_photos: bool = False,
+        send_videos: bool = False,
+        send_roundvideos: bool = False,
+        send_audios: bool = False,
+        send_voices: bool = False,
+        send_docs: bool = False,
+        send_plain: bool = False,
+        edit_rank: bool = False,
+        send_reactions: bool = False,
+        manage_linked_peers: bool = False,
     ) -> None:
         """Mute / set read-only restrictions on ``user`` without kicking them."""
         from telethon.tl.functions.channels import EditBannedRequest
@@ -265,7 +337,14 @@ class TelethonMemberBackend:
 
         try:
             channel = await self._client.get_input_entity(chat_id)
+            if type(channel).__name__ == "InputPeerChat":
+                raise BasicGroupUnsupportedError(
+                    "Telegram basic groups do not support per-user restrict/unban; "
+                    "run `chats migrate-to-supergroup` first"
+                )
             member = await self._client.get_input_entity(coerce_user_ref(user))
+        except BasicGroupUnsupportedError:
+            raise
         except Exception as exc:
             raise self._classify(exc) from exc
         restricted = ChatBannedRights(
@@ -279,6 +358,20 @@ class TelethonMemberBackend:
             send_inline=send_inline,
             embed_links=embed_links,
             send_polls=send_polls,
+            change_info=change_info,
+            invite_users=invite_users,
+            pin_messages=pin_messages,
+            manage_topics=manage_topics,
+            send_photos=send_photos,
+            send_videos=send_videos,
+            send_roundvideos=send_roundvideos,
+            send_audios=send_audios,
+            send_voices=send_voices,
+            send_docs=send_docs,
+            send_plain=send_plain,
+            edit_rank=edit_rank,
+            send_reactions=send_reactions,
+            manage_linked_peers=manage_linked_peers,
         )
         try:
             await self._client(
@@ -291,8 +384,11 @@ class TelethonMemberBackend:
         except Exception as exc:
             raise self._classify(exc) from exc
 
-    async def ban_member(self, *, chat_id: int, user: str) -> None:
+    async def ban_member(
+        self, *, chat_id: int, user: str, revoke_history: bool = False
+    ) -> None:
         from telethon.tl.functions.channels import EditBannedRequest
+        from telethon.tl.functions.messages import DeleteChatUserRequest
         from telethon.tl.types import ChatBannedRights
 
         try:
@@ -300,6 +396,18 @@ class TelethonMemberBackend:
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
             raise self._classify(exc) from exc
+        if type(channel).__name__ == "InputPeerChat":
+            try:
+                await self._client(
+                    DeleteChatUserRequest(
+                        chat_id=channel.chat_id,
+                        user_id=member,
+                        revoke_history=revoke_history,
+                    )
+                )
+            except Exception as exc:
+                raise self._classify(exc) from exc
+            return
         banned = ChatBannedRights(
             until_date=None,
             view_messages=True,
@@ -324,13 +432,38 @@ class TelethonMemberBackend:
 
         try:
             channel = await self._client.get_input_entity(chat_id)
+            if type(channel).__name__ == "InputPeerChat":
+                raise BasicGroupUnsupportedError(
+                    "Telegram basic groups do not support per-user restrict/unban; "
+                    "run `chats migrate-to-supergroup` first"
+                )
             member = await self._client.get_input_entity(coerce_user_ref(user))
+        except BasicGroupUnsupportedError:
+            raise
         except Exception as exc:
             raise self._classify(exc) from exc
         cleared = ChatBannedRights(until_date=None)
         try:
             await self._client(
                 EditBannedRequest(channel=channel, participant=member, banned_rights=cleared)
+            )
+        except Exception as exc:
+            raise self._classify(exc) from exc
+
+    async def set_member_rank(
+        self, *, chat_id: int, user: str, rank: str
+    ) -> None:
+        from telethon.tl.functions.messages import EditChatParticipantRankRequest
+
+        try:
+            peer = await self._client.get_input_entity(chat_id)
+            participant = await self._client.get_input_entity(coerce_user_ref(user))
+            await self._client(
+                EditChatParticipantRankRequest(
+                    peer=peer,
+                    participant=participant,
+                    rank=rank,
+                )
             )
         except Exception as exc:
             raise self._classify(exc) from exc
@@ -400,11 +533,34 @@ def _chat_role(raw: Any) -> str:
     return "member"
 
 
+def _extract_rights_dict(raw_rights: Any) -> dict[str, bool] | None:
+    """Convert Telethon ChatAdminRights / ChatBannedRights to ``dict[str, bool]``."""
+    if raw_rights is None:
+        return None
+    if isinstance(raw_rights, dict):
+        items = raw_rights.items()
+    else:
+        to_dict = getattr(raw_rights, "to_dict", None)
+        if callable(to_dict):
+            raw_map = to_dict()
+            items = raw_map.items() if isinstance(raw_map, dict) else ()
+        else:
+            items = vars(raw_rights).items()
+    result = {
+        str(k): bool(v)
+        for k, v in items
+        if not str(k).startswith("_") and str(k) != "until_date"
+    }
+    return result or None
+
+
 def _to_participant(raw: Any, users: dict[int, Any], role: str) -> Participant | None:
     user_id = _participant_user_id(raw)
     if user_id is None:
         return None
     user = users.get(user_id)
+    raw_rank = getattr(raw, "rank", None)
+    rank = str(raw_rank) if raw_rank else None
     return Participant(
         user_id=user_id,
         username=getattr(user, "username", None),
@@ -412,6 +568,9 @@ def _to_participant(raw: Any, users: dict[int, Any], role: str) -> Participant |
         last_name=getattr(user, "last_name", None),
         is_bot=bool(getattr(user, "bot", False)),
         role=role,
+        admin_rights=_extract_rights_dict(getattr(raw, "admin_rights", None)),
+        banned_rights=_extract_rights_dict(getattr(raw, "banned_rights", None)),
+        rank=rank,
     )
 
 

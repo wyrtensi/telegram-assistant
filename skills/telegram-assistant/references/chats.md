@@ -21,6 +21,7 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
   - [`chats` / `future-creator`](#chats--future-creator)
   - [`chats` / `transfer-ownership`](#chats--transfer-ownership)
   - [`chats` / `delete`](#chats--delete)
+  - [`chats` / `migrate-to-supergroup`](#chats--migrate-to-supergroup)
 - [Scenarios](#scenarios)
   - [`chats inspect`](#chats-inspect)
   - [`chats set-ttl`](#chats-set-ttl)
@@ -32,9 +33,10 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
 - Works on **both `basic_group` and `supergroup`/`channel`**: `inspect`,
   `set-ttl`, `edit-about`, `leave`, `default-rights`, `archive`, `set-photo`,
   `delete-photo`, `future-creator`, `transfer-ownership`, `delete`.
-- **`supergroup`/`channel` only**: `settings` (channel/forum toggles),
-  `admin-log` (returns `[]` for `basic_group`).
-- No `migrate-to-supergroup` command exists in this CLI.
+- **`supergroup`/`channel` only**: `settings` (channel/forum/signature/discussion
+  toggles), `admin-log` (returns `[]` for `basic_group`).
+- **`basic_group` only**: `migrate-to-supergroup` upgrades a legacy basic group
+  to a supergroup irreversibly and returns the new `-100<channel_id>`.
 
 ## Extraction and flag rules
 
@@ -150,7 +152,10 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
   `--noforwards`/`--allow-forwards`, `--hidden-prehistory`/`--visible-prehistory`,
   `--participants-hidden`/`--participants-visible`, `--antispam`/`--no-antispam`,
   `--join-to-send`/`--no-join-to-send`, `--join-request`/`--no-join-request`,
-  `--forum`/`--no-forum`, `--view-forum-as-messages`/`--view-forum-as-topics`.
+  `--forum`/`--no-forum`, `--view-forum-as-messages`/`--view-forum-as-topics`,
+  `--signatures`/`--no-signatures`, `--signature-profiles`/`--no-signature-profiles`,
+  `--discussion-group <ref>`, `--unlink-discussion-group` (mutually exclusive
+  with `--discussion-group`).
 - Required flags: exactly one chat reference and at least one setting flag.
 - From config: `--folder-name` default.
 - Temp file: no.
@@ -172,7 +177,8 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
   `send-stickers`, `send-gifs`, `send-games`, `send-inline`, `embed-links`,
   `send-polls`, `change-info`, `invite-users`, `pin-messages`, `manage-topics`,
   `send-photos`, `send-videos`, `send-audios`, `send-docs`, `send-voices`,
-  `send-roundvideos`, `send-plain`).
+  `send-roundvideos`, `send-plain`, `send-reactions`, `edit-rank`,
+  `manage-linked-peers`).
 - Required flags: exactly one chat reference and at least one permission flag.
 - From config: `--folder-name` default.
 - Temp file: no.
@@ -291,6 +297,24 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
   state chat title, ID, and member count in the plan.
 - Typical errors: `delete_chat permanently destroys the chat for all members
   and requires force=True`, caller is not creator, `access denied ...` (exit 3).
+
+#### `chats` / `migrate-to-supergroup`
+
+- Extract: chat reference (`--chat-id` / `--chat-name` / `--entity`),
+  optional `--folder-name` / `--folder-id`.
+- Required flags: exactly one chat reference targeting a `basic_group`.
+- From config: `--folder-name` default.
+- Temp file: no.
+- Automation: none — **irreversibly upgrades a legacy `basic_group` to a
+  supergroup** via `MigrateChatRequest` and returns `new_chat_id` formatted as
+  `-100<channel_id>`. Run `chats inspect` + `--dry-run` first so the human sees
+  that the migration cannot be undone and the chat ID will change.
+- Confirmation: required (`destructive`, bucket 3 — irreversible). Explicitly
+  state chat title, current ID, and that the supergroup receives a new
+  `-100<channel_id>`.
+- Typical errors: `chat <id> is already a supergroup or channel` (exit 2),
+  `chat <id> is not a basic group and cannot be migrated` (exit 2),
+  caller is not creator, `access denied ...` (exit 3).
 
 
 ## Scenarios

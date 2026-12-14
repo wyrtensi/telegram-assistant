@@ -30,6 +30,7 @@ from telegram_assistant.chats import (
     get_future_creator_after_leave,
     inspect_chat,
     leave_chat,
+    migrate_chat_to_supergroup,
     parse_ttl,
     set_chat_archived,
     set_chat_photo,
@@ -39,7 +40,11 @@ from telegram_assistant.chats import (
     transfer_chat_ownership,
 )
 from telegram_assistant.folders import FolderBackend
-from telegram_assistant.http_api.access import build_authorizer, translate_access_error
+from telegram_assistant.http_api.access import (
+    build_authorizer,
+    resolver_optional,
+    translate_access_error,
+)
 from telegram_assistant.http_api.auth import BearerAuth
 from telegram_assistant.http_api.groups import translate_safety_or_budget_error
 from telegram_assistant.http_api.messages import _translate_flood_wait
@@ -210,6 +215,10 @@ class ChatSettingsBody(_ChatTargetBody):
     join_request: bool | None = None
     forum_enabled: bool | None = None
     view_forum_as_messages: bool | None = None
+    signatures_enabled: bool | None = None
+    profiles_enabled: bool | None = None
+    discussion_group: str | int | None = None
+    unlink_discussion_group: bool = False
 
 
 class ChatTransferOwnershipBody(_ChatTargetBody):
@@ -232,6 +241,10 @@ class ChatDeleteBody(_ChatTargetBody):
     force: bool = False
 
 
+class ChatMigrateBody(_ChatTargetBody):
+    pass
+
+
 class ChatDefaultRightsBody(_ChatTargetBody):
     allow_send_messages: bool | None = None
     allow_send_media: bool | None = None
@@ -252,6 +265,9 @@ class ChatDefaultRightsBody(_ChatTargetBody):
     allow_send_voices: bool | None = None
     allow_send_roundvideos: bool | None = None
     allow_send_plain: bool | None = None
+    allow_send_reactions: bool | None = None
+    allow_edit_rank: bool | None = None
+    allow_manage_linked_peers: bool | None = None
 
 
 class ChatArchiveBody(_ChatTargetBody):
@@ -516,8 +532,13 @@ def build_router() -> APIRouter:
                 join_request=body.join_request,
                 forum_enabled=body.forum_enabled,
                 view_forum_as_messages=body.view_forum_as_messages,
+                signatures_enabled=body.signatures_enabled,
+                profiles_enabled=body.profiles_enabled,
+                discussion_group=body.discussion_group,
+                unlink_discussion_group=body.unlink_discussion_group,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                resolver=resolver_optional(request),
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
@@ -572,6 +593,9 @@ def build_router() -> APIRouter:
                 allow_send_voices=body.allow_send_voices,
                 allow_send_roundvideos=body.allow_send_roundvideos,
                 allow_send_plain=body.allow_send_plain,
+                allow_send_reactions=body.allow_send_reactions,
+                allow_edit_rank=body.allow_edit_rank,
+                allow_manage_linked_peers=body.allow_manage_linked_peers,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
             )
@@ -961,6 +985,43 @@ def build_router() -> APIRouter:
             result = await delete_chat(
                 resolved_chat_id,
                 force=body.force,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.post("/chats/migrate-to-supergroup")
+    async def chats_migrate_to_supergroup(
+        body: ChatMigrateBody, request: Request
+    ) -> dict[str, Any]:
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await migrate_chat_to_supergroup(
+                resolved_chat_id,
                 backend=backend,
                 dry_run=body.dry_run,
                 authorizer=authorizer,

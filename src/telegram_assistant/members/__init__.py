@@ -10,6 +10,7 @@ from telegram_assistant.members.listing import (
     list_members,
 )
 from telegram_assistant.members.service import (
+    BasicGroupUnsupportedError,
     BulkMemberAddFailed,
     BulkMemberAddNeedsReview,
     BulkMemberAddPending,
@@ -45,6 +46,7 @@ from telegram_assistant.members.service import (
     promote_member,
     protected_user_set,
     restrict_member,
+    set_member_rank,
     unban_member,
 )
 
@@ -52,6 +54,7 @@ __all__ = [
     "DEFAULT_MEMBER_LIST_LIMIT",
     "NON_MEMBER_ROLES",
     "VALID_MEMBER_FILTERS",
+    "BasicGroupUnsupportedError",
     "BulkMemberAddFailed",
     "BulkMemberAddNeedsReview",
     "BulkMemberAddPending",
@@ -91,5 +94,6 @@ __all__ = [
     "promote_member",
     "protected_user_set",
     "restrict_member",
+    "set_member_rank",
     "unban_member",
 ]

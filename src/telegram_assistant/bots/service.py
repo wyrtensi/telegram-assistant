@@ -191,6 +191,13 @@ class BotBackend(Protocol):
         manage_call: bool = True,
         anonymous: bool = False,
         other: bool = True,
+        post_stories: bool = False,
+        edit_stories: bool = False,
+        delete_stories: bool = False,
+        manage_direct_messages: bool = False,
+        manage_ranks: bool = False,
+        manage_linked_peers: bool = False,
+        manage_welcome_messages: bool = False,
     ) -> None: ...
 
     async def send_message(
@@ -392,6 +399,13 @@ async def add_bot_to_chat(
     add_admins: bool = False,
     anonymous: bool = False,
     other: bool = True,
+    post_stories: bool = False,
+    edit_stories: bool = False,
+    delete_stories: bool = False,
+    manage_direct_messages: bool = False,
+    manage_ranks: bool = False,
+    manage_linked_peers: bool = False,
+    manage_welcome_messages: bool = False,
     rank: str = "bot",
     dry_run: bool = False,
     authorizer: Authorizer | None = None,
@@ -434,6 +448,13 @@ async def add_bot_to_chat(
         "add_admins": bool(add_admins),
         "anonymous": bool(anonymous),
         "other": bool(other),
+        "post_stories": bool(post_stories),
+        "edit_stories": bool(edit_stories),
+        "delete_stories": bool(delete_stories),
+        "manage_direct_messages": bool(manage_direct_messages),
+        "manage_ranks": bool(manage_ranks),
+        "manage_linked_peers": bool(manage_linked_peers),
+        "manage_welcome_messages": bool(manage_welcome_messages),
     }
 
     if dry_run:

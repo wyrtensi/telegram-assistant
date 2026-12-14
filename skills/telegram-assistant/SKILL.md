@@ -225,7 +225,7 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `groups` | `create` | `write` | Create a supergroup (`--title`/`--external-ref`), optional members/admins, folder, `--invite-only`. | `telegram-assistant groups create ...` |
 | `groups` | `set-layout` | `write` | Switch forum topics layout (`list` ↔ `tabs`). | `telegram-assistant groups set-layout ...` |
 | `groups` | `get-layout` | `read` | Read current forum topics layout (`list` or `tabs`). | `telegram-assistant groups get-layout ...` |
-| `groups` | `rename` | `write` | Rename a supergroup/channel (`--new-title`). | `telegram-assistant groups rename ...` |
+| `groups` | `rename` | `write` | Rename a group, supergroup, or channel (`--new-title`; supports `basic_group`). | `telegram-assistant groups rename ...` |
 | `groups` | `backfill-admins` | `destructive` | Ensure reserve pool admins are present and promoted with `add_admins=True` across groups. | `telegram-assistant groups backfill-admins ...` |
 | `groups` | `backfill-bots` | `destructive` | Ensure reserve bots (e.g. `@planfix_bot`) are present across groups. | `telegram-assistant groups backfill-bots ...` |
 | `bots` | `add` | `write` | Verify `is_bot` and add a bot (`--start-param`, optional `--as-admin` with granular rights). | `telegram-assistant bots add ...` |
@@ -242,11 +242,12 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `topics` | `toggle-general` | `write` | Hide (`--hidden`) or show (`--show`) the General forum topic (`topic_id=1`). | `telegram-assistant topics toggle-general ...` |
 | `members` | `bulk-add` | `destructive` | Add one or many users to a supergroup, optionally as admin. | `telegram-assistant members bulk-add ...` |
 | `members` | `bulk-remove` | `destructive` | Kick (`ban_unban`) or permanently ban (`ban`) users (`--yes`, `--force` for protected). | `telegram-assistant members bulk-remove ...` |
-| `members` | `promote` | `write` | Promote a supergroup member with granular `ChatAdminRights` and `--rank`. | `telegram-assistant members promote ...` |
-| `members` | `demote` | `write` | Revoke admin rights without kicking (`--force` for protected). | `telegram-assistant members demote ...` |
-| `members` | `restrict` | `write` | Mute/restrict a supergroup member without kicking (`--until`, `--force` for protected). | `telegram-assistant members restrict ...` |
+| `members` | `promote` | `write` | Promote a member with granular `ChatAdminRights` and `--rank` (`basic_group` fallback: boolean admin). | `telegram-assistant members promote ...` |
+| `members` | `demote` | `write` | Revoke admin rights without kicking (`--force` for protected; supports `basic_group`). | `telegram-assistant members demote ...` |
+| `members` | `set-rank` | `write` | Set or clear a custom participant rank/title (`--rank`, `--force` for protected). | `telegram-assistant members set-rank ...` |
+| `members` | `restrict` | `write` | Mute/restrict a supergroup member without kicking (`--until`, 22 flags, `--force` for protected). | `telegram-assistant members restrict ...` |
 | `members` | `unban` | `write` | Lift ban or restrictions for a user in a supergroup. | `telegram-assistant members unban ...` |
-| `members` | `list` | `read` | List chat participants (`--filter all\|admins\|bots`, `--query`, `--limit`) or check one user (`--user`). | `telegram-assistant members list ...` |
+| `members` | `list` | `read` | List participants (`--filter all\|admins\|bots`, `--query`, `--limit`, optional rights/rank) or check one `--user`. | `telegram-assistant members list ...` |
 | `invites` | `primary` | `read` | Fetch the active primary permanent invite link (READ-gated). | `telegram-assistant invites primary ...` |
 | `invites` | `create` | `write` | Create invite link (`--title`, `--expire-seconds`, `--usage-limit` OR `--request-needed`). | `telegram-assistant invites create ...` |
 | `invites` | `list` | `read` | List active or `--revoked` exported invite links (`--admin`, `--all-admins`). | `telegram-assistant invites list ...` |
@@ -267,8 +268,8 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `chats` | `set-ttl` | `write` | Change auto-delete period (`--ttl off\|<int><s\|m\|h\|d\|w>`, e.g. `1d`, `7d`, `93d`; CLI-only, posts service message). | `telegram-assistant chats set-ttl ...` |
 | `chats` | `edit-about` | `write` | Update chat description/about text (up to 255 chars). | `telegram-assistant chats edit-about ...` |
 | `chats` | `leave` | `write` | Leave a group/supergroup/channel. | `telegram-assistant chats leave ...` |
-| `chats` | `settings` | `write` | Toggle slowmode, noforwards, hidden prehistory, participants hidden, antispam, join-to-send, join-request, forum, view-as-messages. | `telegram-assistant chats settings ...` |
-| `chats` | `default-rights` | `write` | Patch default member permissions (`--allow-*`/`--block-*`; preserves unspecified flags; works on basic & supergroups). | `telegram-assistant chats default-rights ...` |
+| `chats` | `settings` | `write` | Toggle slowmode, noforwards, prehistory, participants hidden, antispam, join rules, forum, signatures, or discussion group. | `telegram-assistant chats settings ...` |
+| `chats` | `default-rights` | `write` | Patch default member permissions (`--allow-*`/`--block-*`, 22 flags; preserves unspecified flags; basic & supergroups). | `telegram-assistant chats default-rights ...` |
 | `chats` | `archive` | `write` | Archive (`--archive`) or unarchive (`--unarchive`) a chat. | `telegram-assistant chats archive ...` |
 | `chats` | `admin-log` | `read` | Fetch recent supergroup/channel admin-log audit events (`--query`, `--limit`). | `telegram-assistant chats admin-log ...` |
 | `chats` | `set-photo` | `write` | Set or replace a group/supergroup avatar (`--photo`, `.jpg/.png/.webp`, <=10 MiB). | `telegram-assistant chats set-photo ...` |
@@ -276,6 +277,7 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `chats` | `future-creator` | `read` | Query which member Telegram would promote to owner if the creator leaves. | `telegram-assistant chats future-creator ...` |
 | `chats` | `transfer-ownership` | `destructive` | Irreversibly transfer group/supergroup ownership to a human user (2FA `--password-env`, `--force`). | `telegram-assistant chats transfer-ownership ...` |
 | `chats` | `delete` | `destructive` | Permanently delete a supergroup/channel or basic group for all members (`--force`). | `telegram-assistant chats delete ...` |
+| `chats` | `migrate-to-supergroup` | `destructive` | Irreversibly upgrade a legacy `basic_group` to a supergroup (assigns new `-100<channel_id>`). | `telegram-assistant chats migrate-to-supergroup ...` |
 | `messages` | `send` | `write` / `destructive` (mass) | Send text, attachments, scheduled message, or `--rich-markdown <file.md>` article (`--no-spaced-paragraphs`, `--no-line-breaks`, `--media-group`, `--rich-file`, `--vault-dir`), or `--mass` fan-out. | `telegram-assistant messages send ...` |
 | `messages` | `recent` | `read` | Return recent messages from a chat (default limit 5; renders rich articles back to markdown). | `telegram-assistant messages recent ...` |
 | `messages` | `react` | `write` | Set (`--emoji`) or clear (`--clear`) an emoji reaction (`--message-id`). | `telegram-assistant messages react ...` |

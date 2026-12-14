@@ -13,6 +13,7 @@ apply to every command here.
   - [`members` / `bulk-remove`](#members--bulk-remove)
   - [`members` / `promote`](#members--promote)
   - [`members` / `demote`](#members--demote)
+  - [`members` / `set-rank`](#members--set-rank)
   - [`members` / `restrict`](#members--restrict)
   - [`members` / `unban`](#members--unban)
   - [`members` / `list`](#members--list)
@@ -25,31 +26,43 @@ apply to every command here.
 
 ## Group-type compatibility & flag defaults
 
-- **Basic groups (`kind: "basic_group"`):** ONLY `members list` works on basic
-  groups (`GetFullChatRequest`). `members promote`, `demote`, `restrict`,
-  `unban`, `bulk-add`, and `bulk-remove` all use `channels.*` MTProto RPCs and
-  **only work on supergroups and channels**. There is no `migrate-to-supergroup`
-  command in this CLI — if `chats inspect` reports `kind: "basic_group"`, stop
-  and inform the human before attempting write operations.
+- **Basic groups (`kind: "basic_group"`):**
+  - Supported via `messages.*` fallbacks: `members list` (`GetFullChatRequest`),
+    `members bulk-add` (`AddChatUserRequest`, `fwd_limit=50`),
+    `members bulk-remove` (`DeleteChatUserRequest`), `members promote`/`demote`
+    (`EditChatAdminRequest` — boolean admin only; granular `ChatAdminRights` do
+    not exist on basic groups), and `members set-rank`
+    (`EditChatParticipantRankRequest`).
+  - **Supergroups/channels only**: `members restrict` and `members unban`
+    reject `basic_group` with an explicit error advising
+    `chats migrate-to-supergroup` first.
 - **`members promote` defaults (CRITICAL — 8 flags default to `True`):**
   - Default `True`: `--change-info`, `--delete-messages`, `--ban-users`,
     `--invite-users`, `--pin-messages`, `--manage-topics`, `--manage-call`,
     `--other`.
   - Default `False`: `--post-messages`, `--edit-messages`, `--add-admins`,
-    `--anonymous`.
+    `--anonymous`, `--post-stories`, `--edit-stories`, `--delete-stories`,
+    `--manage-direct-messages`, `--manage-ranks`, `--manage-linked-peers`,
+    `--manage-welcome-messages`.
   - Default `--rank`: `'admin'`.
   - Always pass explicit `--no-*` for any right you do NOT want to grant;
     `promote` writes the full `ChatAdminRights` mask (it does not patch prior
     admin rights).
-- **`members restrict` defaults (CRITICAL — all 8 flags default to `True`):**
-  - `--restrict-messages`/`--allow-messages`, `--restrict-media`/`--allow-media`,
-    `--restrict-stickers`/`--allow-stickers`, `--restrict-gifs`/`--allow-gifs`,
-    `--restrict-games`/`--allow-games`, `--restrict-inline`/`--allow-inline`,
-    `--restrict-links`/`--allow-links`, `--restrict-polls`/`--allow-polls` all
-    default to restricted (`True`, full mute). Note the shorter names compared
-    to `chats default-rights` (`--allow-messages`, not `--allow-send-messages`).
+- **`members restrict` defaults (CRITICAL — original 8 flags default to `True`, 14 modern flags default to `False`):**
+  - Default `True` (full mute): `--restrict-messages`/`--allow-messages`,
+    `--restrict-media`/`--allow-media`, `--restrict-stickers`/`--allow-stickers`,
+    `--restrict-gifs`/`--allow-gifs`, `--restrict-games`/`--allow-games`,
+    `--restrict-inline`/`--allow-inline`, `--restrict-links`/`--allow-links`,
+    `--restrict-polls`/`--allow-polls`. Note the shorter names compared to
+    `chats default-rights` (`--allow-messages`, not `--allow-send-messages`).
+  - Default `False` (pass `--restrict-*` to block): `--restrict-change-info`,
+    `--restrict-invite-users`, `--restrict-pin-messages`,
+    `--restrict-manage-topics`, `--restrict-photos`, `--restrict-videos`,
+    `--restrict-roundvideos`, `--restrict-audios`, `--restrict-voices`,
+    `--restrict-docs`, `--restrict-plain`, `--restrict-edit-rank`,
+    `--restrict-reactions`, `--restrict-manage-linked-peers`.
   - To restrict only a subset (e.g. stickers only), explicitly pass `--allow-*`
-    for every capability that should remain allowed.
+    for every default-`True` capability that should remain allowed.
 
 ## Extraction and flag rules
 
@@ -106,13 +119,13 @@ apply to every command here.
 - Required flags: exactly one chat reference and `--user`.
 - From config: `--folder-name` default when resolving `--chat-name`.
 - Temp file: no.
-- Automation: none — WRITE-gated admin promotion (supergroups/channels only).
-  Run `--dry-run` first and display the complete rights matrix and `--rank`
-  from dry-run output.
+- Automation: none — WRITE-gated admin promotion (supergroups/channels use
+  granular `EditAdminRequest`; `basic_group` falls back to boolean
+  `EditChatAdminRequest`). Run `--dry-run` first and display the complete
+  rights matrix and `--rank` from dry-run output.
 - Confirmation: required (`write`, bucket 2).
 - Typical errors: `access denied ...` (exit 3), caller lacks `add_admins`
-  right, user is not a member of the supergroup, `basic_group` rejected,
-  entity not-found (exit 2).
+  right, user is not a member of the group, entity not-found (exit 2).
 
 #### `members` / `demote`
 
@@ -123,11 +136,29 @@ apply to every command here.
 - Required flags: exactly one chat reference and `--user`.
 - From config: `--folder-name` default; protected accounts set.
 - Temp file: no.
-- Automation: none — revokes all admin privileges without kicking (supergroups/channels
-  only). Omit `--force` in `--dry-run`; dry-run warns if the user is protected.
+- Automation: none — revokes all admin privileges without kicking (supports
+  both supergroups/channels and `basic_group`). Omit `--force` in `--dry-run`;
+  dry-run warns if the user is protected.
 - Confirmation: required after dry-run (`write`, bucket 2).
 - Typical errors: protected-account refusal without `--force`,
   `access denied ...` (exit 3), entity not-found (exit 2).
+
+#### `members` / `set-rank`
+
+- Extract: chat reference (`--chat-id` / `--chat-name` / `--entity`),
+  optional `--folder-name` / `--folder-id`, `--user`, `--rank` (custom
+  participant title; empty string `""` clears it), optional `--force` (only
+  after post-dry-run approval for a protected account).
+- Required flags: exactly one chat reference, `--user`, and `--rank`.
+- From config: `--folder-name` default; protected accounts set.
+- Temp file: no.
+- Automation: none — WRITE-gated participant rank update
+  (`EditChatParticipantRankRequest`, works on both supergroups and basic
+  groups). Omit `--force` in `--dry-run`.
+- Confirmation: required after dry-run (`write`, bucket 2).
+- Typical errors: protected-account refusal without `--force`, caller lacks
+  `manage_ranks` / admin rights, `access denied ...` (exit 3), entity not-found
+  (exit 2).
 
 #### `members` / `restrict`
 
@@ -172,8 +203,9 @@ apply to every command here.
 - From config: `--folder-name` default.
 - Temp file: no.
 - Automation: read-only — works on **both** supergroups/channels and
-  `basic_group`. Returns `role` (`creator`/`admin`/`member`/`restricted`/`banned`),
-  not granular `admin_rights` per user. Run immediately, no `--dry-run`.
+  `basic_group`. Returns `role` (`creator`/`admin`/`member`/`restricted`/`banned`)
+  plus optional `admin_rights`, `banned_rights`, and `rank` when populated by
+  Telegram (omitted on plain members without them). Run immediately, no `--dry-run`.
 - Confirmation: not required (`read`, bucket 1, READ-gated).
 - Typical errors: `exactly one of --chat-id, --chat-name, or --entity must
   be supplied`, `unknown filter '...'` (exit 2), `access denied ...` (exit 3).

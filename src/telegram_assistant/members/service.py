@@ -180,6 +180,13 @@ async def _call_promote_admin(
     manage_call: bool | None = None,
     anonymous: bool | None = None,
     other: bool | None = None,
+    post_stories: bool | None = None,
+    edit_stories: bool | None = None,
+    delete_stories: bool | None = None,
+    manage_direct_messages: bool | None = None,
+    manage_ranks: bool | None = None,
+    manage_linked_peers: bool | None = None,
+    manage_welcome_messages: bool | None = None,
 ) -> None:
     """Invoke ``backend.promote_admin``, passing optional kwargs only if supported.
 
@@ -208,11 +215,87 @@ async def _call_promote_admin(
         "manage_call": manage_call,
         "anonymous": anonymous,
         "other": other,
+        "post_stories": post_stories,
+        "edit_stories": edit_stories,
+        "delete_stories": delete_stories,
+        "manage_direct_messages": manage_direct_messages,
+        "manage_ranks": manage_ranks,
+        "manage_linked_peers": manage_linked_peers,
+        "manage_welcome_messages": manage_welcome_messages,
     }
     for key, val in optional_rights.items():
         if val is not None and (accepts_varkw or key in params):
             kwargs[key] = bool(val)
     await backend.promote_admin(**kwargs)
+
+
+async def _call_restrict_member(
+    backend: Any,
+    *,
+    chat_id: int,
+    user: str,
+    until_date: datetime | int | None = None,
+    send_messages: bool = True,
+    send_media: bool = True,
+    send_stickers: bool = True,
+    send_gifs: bool = True,
+    send_games: bool = True,
+    send_inline: bool = True,
+    embed_links: bool = True,
+    send_polls: bool = True,
+    change_info: bool = False,
+    invite_users: bool = False,
+    pin_messages: bool = False,
+    manage_topics: bool = False,
+    send_photos: bool = False,
+    send_videos: bool = False,
+    send_roundvideos: bool = False,
+    send_audios: bool = False,
+    send_voices: bool = False,
+    send_docs: bool = False,
+    send_plain: bool = False,
+    edit_rank: bool = False,
+    send_reactions: bool = False,
+    manage_linked_peers: bool = False,
+) -> None:
+    """Invoke ``backend.restrict_member``, forwarding newer flags only if supported."""
+    params = inspect.signature(backend.restrict_member).parameters
+    accepts_varkw = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    kwargs: dict[str, Any] = {
+        "chat_id": chat_id,
+        "user": user,
+        "until_date": until_date,
+        "send_messages": send_messages,
+        "send_media": send_media,
+        "send_stickers": send_stickers,
+        "send_gifs": send_gifs,
+        "send_games": send_games,
+        "send_inline": send_inline,
+        "embed_links": embed_links,
+        "send_polls": send_polls,
+    }
+    modern_flags = {
+        "change_info": change_info,
+        "invite_users": invite_users,
+        "pin_messages": pin_messages,
+        "manage_topics": manage_topics,
+        "send_photos": send_photos,
+        "send_videos": send_videos,
+        "send_roundvideos": send_roundvideos,
+        "send_audios": send_audios,
+        "send_voices": send_voices,
+        "send_docs": send_docs,
+        "send_plain": send_plain,
+        "edit_rank": edit_rank,
+        "send_reactions": send_reactions,
+        "manage_linked_peers": manage_linked_peers,
+    }
+    for key, val in modern_flags.items():
+        if accepts_varkw or key in params:
+            kwargs[key] = bool(val)
+    await backend.restrict_member(**kwargs)
 
 
 def _mark_aborted_item_needs_review(
@@ -246,6 +329,10 @@ class MemberAlreadyPresentError(MemberAddError):
 
 class MemberNotPresentError(MemberAddError):
     """Telegram reports the user is not in the chat — treated as success on remove."""
+
+
+class BasicGroupUnsupportedError(ValueError):
+    """Raised when a supergroup/channel-only operation is called on a basic group."""
 
 
 class BulkMemberAddFailed(RuntimeError):
@@ -1358,10 +1445,11 @@ async def bulk_remove_members(
                 await backend.unban_member(chat_id=chat_id, user=user_ref)
             except AccountSafetyError as exc:
                 raise _SafetyAbortSignal(exc, spec.idempotency_key) from exc
-            except MemberNotPresentError:
-                # Ban succeeded — Telegram now reports the user is gone, which
-                # is the desired terminal state for ban_unban. Treat the unban
-                # as a no-op rather than a failure.
+            except (MemberNotPresentError, BasicGroupUnsupportedError):
+                # Ban/kick succeeded — either Telegram reports the user is gone
+                # or this is a basic group where DeleteChatUserRequest already
+                # removed the user without blacklisting them. Treat unban as a
+                # no-op rather than a failure.
                 pass
             except Exception as exc:
                 # Ban already happened. Surface the unban failure with context
@@ -1579,6 +1667,13 @@ class MemberModerationBackend(Protocol):
         manage_call: bool = True,
         anonymous: bool = False,
         other: bool = True,
+        post_stories: bool = False,
+        edit_stories: bool = False,
+        delete_stories: bool = False,
+        manage_direct_messages: bool = False,
+        manage_ranks: bool = False,
+        manage_linked_peers: bool = False,
+        manage_welcome_messages: bool = False,
     ) -> None:
         ...
 
@@ -1605,10 +1700,27 @@ class MemberModerationBackend(Protocol):
         send_inline: bool = True,
         embed_links: bool = True,
         send_polls: bool = True,
+        change_info: bool = False,
+        invite_users: bool = False,
+        pin_messages: bool = False,
+        manage_topics: bool = False,
+        send_photos: bool = False,
+        send_videos: bool = False,
+        send_roundvideos: bool = False,
+        send_audios: bool = False,
+        send_voices: bool = False,
+        send_docs: bool = False,
+        send_plain: bool = False,
+        edit_rank: bool = False,
+        send_reactions: bool = False,
+        manage_linked_peers: bool = False,
     ) -> None:
         ...
 
     async def unban_member(self, *, chat_id: int, user: str) -> None:
+        ...
+
+    async def set_member_rank(self, *, chat_id: int, user: str, rank: str) -> None:
         ...
 
 
@@ -1656,6 +1768,13 @@ async def promote_member(
     add_admins: bool = False,
     anonymous: bool = False,
     other: bool = True,
+    post_stories: bool = False,
+    edit_stories: bool = False,
+    delete_stories: bool = False,
+    manage_direct_messages: bool = False,
+    manage_ranks: bool = False,
+    manage_linked_peers: bool = False,
+    manage_welcome_messages: bool = False,
     rank: str = "admin",
     dry_run: bool = False,
     authorizer: Authorizer | None = None,
@@ -1681,6 +1800,13 @@ async def promote_member(
         "add_admins": bool(add_admins),
         "anonymous": bool(anonymous),
         "other": bool(other),
+        "post_stories": bool(post_stories),
+        "edit_stories": bool(edit_stories),
+        "delete_stories": bool(delete_stories),
+        "manage_direct_messages": bool(manage_direct_messages),
+        "manage_ranks": bool(manage_ranks),
+        "manage_linked_peers": bool(manage_linked_peers),
+        "manage_welcome_messages": bool(manage_welcome_messages),
         "rank": rank,
     }
     if dry_run:
@@ -1711,6 +1837,13 @@ async def promote_member(
             manage_call=bool(manage_call),
             anonymous=bool(anonymous),
             other=bool(other),
+            post_stories=bool(post_stories),
+            edit_stories=bool(edit_stories),
+            delete_stories=bool(delete_stories),
+            manage_direct_messages=bool(manage_direct_messages),
+            manage_ranks=bool(manage_ranks),
+            manage_linked_peers=bool(manage_linked_peers),
+            manage_welcome_messages=bool(manage_welcome_messages),
         )
 
     try:
@@ -1863,6 +1996,20 @@ async def restrict_member(
     send_inline: bool = True,
     embed_links: bool = True,
     send_polls: bool = True,
+    change_info: bool = False,
+    invite_users: bool = False,
+    pin_messages: bool = False,
+    manage_topics: bool = False,
+    send_photos: bool = False,
+    send_videos: bool = False,
+    send_roundvideos: bool = False,
+    send_audios: bool = False,
+    send_voices: bool = False,
+    send_docs: bool = False,
+    send_plain: bool = False,
+    edit_rank: bool = False,
+    send_reactions: bool = False,
+    manage_linked_peers: bool = False,
     dry_run: bool = False,
     protected_users: Iterable[str] | None = None,
     force: bool = False,
@@ -1895,6 +2042,20 @@ async def restrict_member(
         "send_inline": bool(send_inline),
         "embed_links": bool(embed_links),
         "send_polls": bool(send_polls),
+        "change_info": bool(change_info),
+        "invite_users": bool(invite_users),
+        "pin_messages": bool(pin_messages),
+        "manage_topics": bool(manage_topics),
+        "send_photos": bool(send_photos),
+        "send_videos": bool(send_videos),
+        "send_roundvideos": bool(send_roundvideos),
+        "send_audios": bool(send_audios),
+        "send_voices": bool(send_voices),
+        "send_docs": bool(send_docs),
+        "send_plain": bool(send_plain),
+        "edit_rank": bool(edit_rank),
+        "send_reactions": bool(send_reactions),
+        "manage_linked_peers": bool(manage_linked_peers),
     }
     if warnings:
         details["warnings"] = warnings
@@ -1909,7 +2070,8 @@ async def restrict_member(
         )
 
     async def _do() -> None:
-        await backend.restrict_member(
+        await _call_restrict_member(
+            backend,
             chat_id=chat_id,
             user=normalized.value,
             until_date=until_date,
@@ -1921,6 +2083,20 @@ async def restrict_member(
             send_inline=send_inline,
             embed_links=embed_links,
             send_polls=send_polls,
+            change_info=change_info,
+            invite_users=invite_users,
+            pin_messages=pin_messages,
+            manage_topics=manage_topics,
+            send_photos=send_photos,
+            send_videos=send_videos,
+            send_roundvideos=send_roundvideos,
+            send_audios=send_audios,
+            send_voices=send_voices,
+            send_docs=send_docs,
+            send_plain=send_plain,
+            edit_rank=edit_rank,
+            send_reactions=send_reactions,
+            manage_linked_peers=manage_linked_peers,
         )
 
     try:
@@ -1999,4 +2175,78 @@ async def unban_member(
         normalized_user=normalized.value,
         action="unbanned",
         dry_run=False,
+    )
+
+
+async def set_member_rank(
+    *,
+    backend: Any,
+    chat_id: int,
+    user: str,
+    rank: str = "",
+    dry_run: bool = False,
+    protected_users: Iterable[str] | None = None,
+    force: bool = False,
+    authorizer: Authorizer | None = None,
+    pacer: Pacer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+) -> MemberModerationResult:
+    """Set or clear a custom participant rank/title in ``chat_id`` (WRITE-gated)."""
+    if not isinstance(rank, str):
+        raise ValueError("rank must be a string")
+    normalized = normalize_user_ref(user)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+    warnings = _check_protected_member(
+        normalized,
+        action="set rank on",
+        protected_users=protected_users,
+        force=force,
+        dry_run=dry_run,
+    )
+    details: dict[str, Any] = {"rank": rank}
+    if warnings:
+        details["warnings"] = warnings
+    if dry_run:
+        return MemberModerationResult(
+            telegram_chat_id=chat_id,
+            user=user,
+            normalized_user=normalized.value,
+            action="would_set_rank",
+            dry_run=True,
+            details=details,
+        )
+
+    set_rank_fn = getattr(backend, "set_member_rank", None)
+    if not callable(set_rank_fn):
+        raise NotImplementedError("backend does not support set_member_rank")
+
+    async def _do() -> None:
+        await set_rank_fn(chat_id=chat_id, user=normalized.value, rank=rank)
+
+    try:
+        if pacer is not None:
+            await pacer.run(f"member_mod:{account_id or 'default'}", _do)
+        else:
+            await _do()
+    except AccountSafetyError as exc:
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=chat_id,
+            operation="set_member_rank",
+        )
+        raise
+
+    return MemberModerationResult(
+        telegram_chat_id=chat_id,
+        user=user,
+        normalized_user=normalized.value,
+        action="rank_updated",
+        dry_run=False,
+        details={"rank": rank},
     )

@@ -127,12 +127,21 @@ class TelethonBotBackend:
                     )
                 )
                 return
-            result = await self._client(
-                functions.channels.InviteToChannelRequest(
-                    channel=chat_peer,
-                    users=[bot_peer],
+            if type(chat_peer).__name__ == "InputPeerChat":
+                result = await self._client(
+                    functions.messages.AddChatUserRequest(
+                        chat_id=chat_peer.chat_id,
+                        user_id=bot_peer,
+                        fwd_limit=50,
+                    )
                 )
-            )
+            else:
+                result = await self._client(
+                    functions.channels.InviteToChannelRequest(
+                        channel=chat_peer,
+                        users=[bot_peer],
+                    )
+                )
         except Exception as exc:
             raise self._translate_error(exc) from exc
         _check_missing_invitees(result, user=str(bot_ref))
@@ -155,8 +164,16 @@ class TelethonBotBackend:
         manage_call: bool = True,
         anonymous: bool = False,
         other: bool = True,
+        post_stories: bool = False,
+        edit_stories: bool = False,
+        delete_stories: bool = False,
+        manage_direct_messages: bool = False,
+        manage_ranks: bool = False,
+        manage_linked_peers: bool = False,
+        manage_welcome_messages: bool = False,
     ) -> None:
         from telethon.tl.functions.channels import EditAdminRequest
+        from telethon.tl.functions.messages import EditChatAdminRequest
         from telethon.tl.types import ChatAdminRights
 
         try:
@@ -164,6 +181,19 @@ class TelethonBotBackend:
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
             raise self._translate_error(exc) from exc
+
+        if type(channel).__name__ == "InputPeerChat":
+            try:
+                await self._client(
+                    EditChatAdminRequest(
+                        chat_id=channel.chat_id,
+                        user_id=member,
+                        is_admin=True,
+                    )
+                )
+            except Exception as exc:
+                raise self._translate_error(exc) from exc
+            return
 
         rights = ChatAdminRights(
             change_info=change_info,
@@ -178,6 +208,13 @@ class TelethonBotBackend:
             manage_call=manage_call,
             other=other,
             manage_topics=manage_topics,
+            post_stories=post_stories,
+            edit_stories=edit_stories,
+            delete_stories=delete_stories,
+            manage_direct_messages=manage_direct_messages,
+            manage_ranks=manage_ranks,
+            manage_linked_peers=manage_linked_peers,
+            manage_welcome_messages=manage_welcome_messages,
         )
         try:
             await self._client(

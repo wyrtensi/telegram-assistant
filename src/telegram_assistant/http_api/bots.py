@@ -87,6 +87,13 @@ class BotAddBody(_BotChatTargetBody):
     add_admins: bool = False
     anonymous: bool = False
     other: bool = True
+    post_stories: bool = False
+    edit_stories: bool = False
+    delete_stories: bool = False
+    manage_direct_messages: bool = False
+    manage_ranks: bool = False
+    manage_linked_peers: bool = False
+    manage_welcome_messages: bool = False
     rank: str = "bot"
     invite_only: bool | None = None
 
@@ -230,6 +237,13 @@ def build_router() -> APIRouter:
                 add_admins=body.add_admins,
                 anonymous=body.anonymous,
                 other=body.other,
+                post_stories=body.post_stories,
+                edit_stories=body.edit_stories,
+                delete_stories=body.delete_stories,
+                manage_direct_messages=body.manage_direct_messages,
+                manage_ranks=body.manage_ranks,
+                manage_linked_peers=body.manage_linked_peers,
+                manage_welcome_messages=body.manage_welcome_messages,
                 rank=body.rank,
                 dry_run=body.dry_run,
                 authorizer=authorizer,

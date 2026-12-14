@@ -4569,6 +4569,20 @@ def members_restrict(
     send_inline: bool = typer.Option(True, "--restrict-inline/--allow-inline", help="Restrict inline bots."),
     embed_links: bool = typer.Option(True, "--restrict-links/--allow-links", help="Restrict link previews."),
     send_polls: bool = typer.Option(True, "--restrict-polls/--allow-polls", help="Restrict sending polls."),
+    change_info: bool = typer.Option(False, "--restrict-change-info/--allow-change-info", help="Restrict changing chat info."),
+    invite_users: bool = typer.Option(False, "--restrict-invite-users/--allow-invite-users", help="Restrict inviting users."),
+    pin_messages: bool = typer.Option(False, "--restrict-pin-messages/--allow-pin-messages", help="Restrict pinning messages."),
+    manage_topics: bool = typer.Option(False, "--restrict-manage-topics/--allow-manage-topics", help="Restrict creating/managing topics."),
+    send_photos: bool = typer.Option(False, "--restrict-photos/--allow-photos", help="Restrict sending photos."),
+    send_videos: bool = typer.Option(False, "--restrict-videos/--allow-videos", help="Restrict sending videos."),
+    send_roundvideos: bool = typer.Option(False, "--restrict-roundvideos/--allow-roundvideos", help="Restrict sending video notes."),
+    send_audios: bool = typer.Option(False, "--restrict-audios/--allow-audios", help="Restrict sending audio."),
+    send_voices: bool = typer.Option(False, "--restrict-voices/--allow-voices", help="Restrict sending voice messages."),
+    send_docs: bool = typer.Option(False, "--restrict-docs/--allow-docs", help="Restrict sending documents."),
+    send_plain: bool = typer.Option(False, "--restrict-plain/--allow-plain", help="Restrict sending plain text."),
+    edit_rank: bool = typer.Option(False, "--restrict-edit-rank/--allow-edit-rank", help="Restrict editing own rank/tag."),
+    send_reactions: bool = typer.Option(False, "--restrict-reactions/--allow-reactions", help="Restrict sending reactions."),
+    manage_linked_peers: bool = typer.Option(False, "--restrict-manage-linked-peers/--allow-manage-linked-peers", help="Restrict managing linked peers."),
     force: bool = typer.Option(False, "--force", help="Allow restricting protected/reserve accounts."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
     config_path: Path | None = typer.Option(  # noqa: B008
@@ -4637,6 +4651,20 @@ def members_restrict(
                 send_inline=send_inline,
                 embed_links=embed_links,
                 send_polls=send_polls,
+                change_info=change_info,
+                invite_users=invite_users,
+                pin_messages=pin_messages,
+                manage_topics=manage_topics,
+                send_photos=send_photos,
+                send_videos=send_videos,
+                send_roundvideos=send_roundvideos,
+                send_audios=send_audios,
+                send_voices=send_voices,
+                send_docs=send_docs,
+                send_plain=send_plain,
+                edit_rank=edit_rank,
+                send_reactions=send_reactions,
+                manage_linked_peers=manage_linked_peers,
                 dry_run=dry_run,
                 protected_users=protected,
                 force=force,
@@ -4756,6 +4784,13 @@ def members_promote(
     add_admins: bool = typer.Option(False, "--add-admins/--no-add-admins", help="Allow appointing other admins."),
     anonymous: bool = typer.Option(False, "--anonymous/--no-anonymous", help="Remain anonymous in chat."),
     other: bool = typer.Option(True, "--other/--no-other", help="Grant other/manage-chat right."),
+    post_stories: bool = typer.Option(False, "--post-stories/--no-post-stories", help="Allow posting stories."),
+    edit_stories: bool = typer.Option(False, "--edit-stories/--no-edit-stories", help="Allow editing stories."),
+    delete_stories: bool = typer.Option(False, "--delete-stories/--no-delete-stories", help="Allow deleting stories."),
+    manage_direct_messages: bool = typer.Option(False, "--manage-direct-messages/--no-manage-direct-messages", help="Allow managing channel direct messages."),
+    manage_ranks: bool = typer.Option(False, "--manage-ranks/--no-manage-ranks", help="Allow managing participant ranks/tags."),
+    manage_linked_peers: bool = typer.Option(False, "--manage-linked-peers/--no-manage-linked-peers", help="Allow managing linked peers."),
+    manage_welcome_messages: bool = typer.Option(False, "--manage-welcome-messages/--no-manage-welcome-messages", help="Allow managing welcome messages."),
     rank: str = typer.Option("admin", "--rank", help="Custom admin title."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
     config_path: Path | None = typer.Option(  # noqa: B008
@@ -4810,6 +4845,13 @@ def members_promote(
                 add_admins=add_admins,
                 anonymous=anonymous,
                 other=other,
+                post_stories=post_stories,
+                edit_stories=edit_stories,
+                delete_stories=delete_stories,
+                manage_direct_messages=manage_direct_messages,
+                manage_ranks=manage_ranks,
+                manage_linked_peers=manage_linked_peers,
+                manage_welcome_messages=manage_welcome_messages,
                 rank=rank,
                 dry_run=dry_run,
                 authorizer=authorizer,
@@ -4830,6 +4872,88 @@ def members_promote(
     except Exception as exc:
         _raise_for_access_or_entity_error(exc)
         typer.echo(f"members promote failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@members_app.command("set-rank")
+def members_set_rank(
+    user: str = typer.Option(..., "--user", help="User reference (@username or user_id)."),
+    rank: str = typer.Option(..., "--rank", help="Custom rank/title (pass empty string '' to clear)."),
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    force: bool = typer.Option(False, "--force", help="Allow changing rank on protected/reserve accounts."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Set or clear a custom participant rank/title (EditChatParticipantRankRequest, WRITE-gated)."""
+    from telegram_assistant.folders import FolderError
+    from telegram_assistant.members import protected_user_set, set_member_rank
+    from telegram_assistant.plugins import build_registry
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, _store, open_backends = _build_member_backends(config_path)
+    protected = protected_user_set(
+        config=config.telegram, plugins=build_registry(config)
+    )
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            member_backend, folder_backend = await open_backends()
+            resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
+                manager=manager,
+                config=config,
+                folder_backend=folder_backend,
+                chat_id=chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=resolved_folder_name,
+                folder_id=effective_folder_id,
+            )
+            result = await set_member_rank(
+                backend=member_backend,
+                chat_id=resolved_chat_id,
+                user=user,
+                rank=rank,
+                dry_run=dry_run,
+                protected_users=protected,
+                force=force,
+                authorizer=authorizer,
+                account_id=getattr(config, "account_id", None),
+            )
+            return result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"members set-rank failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(json.dumps(payload, sort_keys=True, default=str))
@@ -5410,6 +5534,10 @@ def chats_settings(
     join_request: bool | None = typer.Option(None, "--join-request/--no-join-request", help="Require admin approval for join requests."),
     forum_enabled: bool | None = typer.Option(None, "--forum/--no-forum", help="Enable/disable forum topics mode."),
     view_forum_as_messages: bool | None = typer.Option(None, "--view-forum-as-messages/--view-forum-as-topics", help="Display forum supergroup as a flat message stream or topics list."),
+    signatures_enabled: bool | None = typer.Option(None, "--signatures/--no-signatures", help="Enable/disable author signatures on channel posts."),
+    profiles_enabled: bool | None = typer.Option(None, "--signature-profiles/--no-signature-profiles", help="Show/hide author profile links next to channel post signatures."),
+    discussion_group: str | None = typer.Option(None, "--discussion-group", help="Supergroup @username or numeric chat_id to link as channel discussion group."),
+    unlink_discussion_group: bool = typer.Option(False, "--unlink-discussion-group", help="Unlink the current discussion group from a channel."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
     config_path: Path | None = typer.Option(  # noqa: B008
         None, "--config", "-c", help="Path to config.yml.", exists=False
@@ -5464,8 +5592,13 @@ def chats_settings(
                 join_request=join_request,
                 forum_enabled=forum_enabled,
                 view_forum_as_messages=view_forum_as_messages,
+                signatures_enabled=signatures_enabled,
+                profiles_enabled=profiles_enabled,
+                discussion_group=discussion_group,
+                unlink_discussion_group=unlink_discussion_group,
                 dry_run=dry_run,
                 authorizer=authorizer,
+                resolver=resolver,
             )
             return result if isinstance(result, dict) else result.to_dict()
         finally:
@@ -5513,6 +5646,9 @@ def chats_default_rights(
     allow_send_voices: bool | None = typer.Option(None, "--allow-send-voices/--block-send-voices", help="Allow/block sending voice messages."),
     allow_send_roundvideos: bool | None = typer.Option(None, "--allow-send-roundvideos/--block-send-roundvideos", help="Allow/block sending video notes."),
     allow_send_plain: bool | None = typer.Option(None, "--allow-send-plain/--block-send-plain", help="Allow/block sending plain text."),
+    allow_send_reactions: bool | None = typer.Option(None, "--allow-send-reactions/--block-send-reactions", help="Allow/block sending reactions."),
+    allow_edit_rank: bool | None = typer.Option(None, "--allow-edit-rank/--block-edit-rank", help="Allow/block editing own rank/tag."),
+    allow_manage_linked_peers: bool | None = typer.Option(None, "--allow-manage-linked-peers/--block-manage-linked-peers", help="Allow/block managing linked peers."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
     config_path: Path | None = typer.Option(  # noqa: B008
         None, "--config", "-c", help="Path to config.yml.", exists=False
@@ -5577,6 +5713,9 @@ def chats_default_rights(
                 allow_send_voices=allow_send_voices,
                 allow_send_roundvideos=allow_send_roundvideos,
                 allow_send_plain=allow_send_plain,
+                allow_send_reactions=allow_send_reactions,
+                allow_edit_rank=allow_edit_rank,
+                allow_manage_linked_peers=allow_manage_linked_peers,
                 dry_run=dry_run,
                 authorizer=authorizer,
             )
@@ -6144,6 +6283,81 @@ def chats_delete(
     except Exception as exc:
         _raise_for_access_or_entity_error(exc)
         typer.echo(f"chats delete failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@chats_app.command("migrate-to-supergroup")
+def chats_migrate_to_supergroup(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id of the basic group."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Irreversibly upgrade a legacy basic group to a supergroup (MigrateChatRequest, WRITE-gated)."""
+    from telegram_assistant.chats import migrate_chat_to_supergroup
+    from telegram_assistant.folders import FolderError, resolve_chat_in_folder
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, open_backends = _build_chat_manage_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            manage_backend, folder_backend, resolver = await open_backends()
+            if entity is not None:
+                resolved_chat_id = (await resolver.resolve(entity)).chat_id
+            elif chat_id is not None:
+                resolved_chat_id = chat_id
+            else:
+                resolved = await resolve_chat_in_folder(
+                    folder_backend,
+                    folder_name=resolved_folder_name or "",
+                    chat_name=chat_name or "",
+                    folder_id=effective_folder_id,
+                )
+                resolved_chat_id = resolved.chat_id
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await migrate_chat_to_supergroup(
+                resolved_chat_id,
+                backend=manage_backend,
+                dry_run=dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"chats migrate-to-supergroup failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(json.dumps(payload, sort_keys=True, default=str))
@@ -11045,6 +11259,13 @@ def bots_add(
     add_admins: bool = typer.Option(False, "--add-admins/--no-add-admins", help="Admin right: add admins."),
     anonymous: bool = typer.Option(False, "--anonymous/--no-anonymous", help="Admin right: anonymous."),
     other: bool = typer.Option(True, "--other/--no-other", help="Admin right: other/manage chat."),
+    post_stories: bool = typer.Option(False, "--post-stories/--no-post-stories", help="Admin right: post stories."),
+    edit_stories: bool = typer.Option(False, "--edit-stories/--no-edit-stories", help="Admin right: edit stories."),
+    delete_stories: bool = typer.Option(False, "--delete-stories/--no-delete-stories", help="Admin right: delete stories."),
+    manage_direct_messages: bool = typer.Option(False, "--manage-direct-messages/--no-manage-direct-messages", help="Admin right: manage channel direct messages."),
+    manage_ranks: bool = typer.Option(False, "--manage-ranks/--no-manage-ranks", help="Admin right: manage participant ranks."),
+    manage_linked_peers: bool = typer.Option(False, "--manage-linked-peers/--no-manage-linked-peers", help="Admin right: manage linked peers."),
+    manage_welcome_messages: bool = typer.Option(False, "--manage-welcome-messages/--no-manage-welcome-messages", help="Admin right: manage welcome messages."),
     rank: str = typer.Option("bot", "--rank", help="Custom admin title when --as-admin is set."),
     invite_only: bool | None = typer.Option(None, "--invite-only/--no-invite-only", help="Override invite_only policy."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
@@ -11108,6 +11329,13 @@ def bots_add(
                 add_admins=add_admins,
                 anonymous=anonymous,
                 other=other,
+                post_stories=post_stories,
+                edit_stories=edit_stories,
+                delete_stories=delete_stories,
+                manage_direct_messages=manage_direct_messages,
+                manage_ranks=manage_ranks,
+                manage_linked_peers=manage_linked_peers,
+                manage_welcome_messages=manage_welcome_messages,
                 rank=rank,
                 dry_run=dry_run,
                 authorizer=authorizer,

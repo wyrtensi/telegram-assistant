@@ -21,7 +21,7 @@ When `--as-admin` is passed to `bots add`, Telegram receives a complete
 
 | Default `True` (pass `--no-*` to revoke!) | Default `False` |
 |---|---|
-| `--change-info`, `--delete-messages`, `--ban-users`, `--invite-users`, `--pin-messages`, `--manage-topics`, `--manage-call`, `--other` | `--post-messages`, `--edit-messages`, `--add-admins`, `--anonymous` |
+| `--change-info`, `--delete-messages`, `--ban-users`, `--invite-users`, `--pin-messages`, `--manage-topics`, `--manage-call`, `--other` | `--post-messages`, `--edit-messages`, `--add-admins`, `--anonymous`, `--post-stories`, `--edit-stories`, `--delete-stories`, `--manage-direct-messages`, `--manage-ranks`, `--manage-linked-peers`, `--manage-welcome-messages` |
 
 - Default `--rank`: `'bot'` (omit `--rank` unless the human asks for a custom
   title, or show the default `'bot'` in the plan).
@@ -30,9 +30,10 @@ When `--as-admin` is passed to `bots add`, Telegram receives a complete
   **must explicitly pass `--no-*` for every unwanted default-`True` flag**
   (`--no-change-info --no-delete-messages --no-ban-users --no-pin-messages --no-manage-call --no-other`
   plus `--no-add-admins` etc.). Otherwise the bot silently receives ban/delete rights.
-- **Group-type compatibility:** `bots add` uses `channels.InviteToChannelRequest`
-  and `channels.EditAdminRequest` — it targets **supergroups and channels**,
-  not legacy `basic_group` chats.
+- **Group-type compatibility:** `bots add` supports **both supergroups/channels**
+  (`channels.InviteToChannelRequest` / `channels.EditAdminRequest`) and legacy
+  **`basic_group`** chats (`messages.AddChatUserRequest` / boolean
+  `messages.EditChatAdminRequest` without granular `ChatAdminRights`).
 
 ## Extraction and flag rules
 
@@ -49,8 +50,13 @@ When `--as-admin` is passed to `bots add`, Telegram receives a complete
   `--invite-users`/`--no-invite-users`, `--pin-messages`/`--no-pin-messages`,
   `--manage-topics`/`--no-manage-topics`, `--manage-call`/`--no-manage-call`,
   `--add-admins`/`--no-add-admins`, `--anonymous`/`--no-anonymous`,
-  `--other`/`--no-other`), optional `--rank`, optional
-  `--invite-only`/`--no-invite-only`.
+  `--other`/`--no-other`, `--post-stories`/`--no-post-stories`,
+  `--edit-stories`/`--no-edit-stories`, `--delete-stories`/`--no-delete-stories`,
+  `--manage-direct-messages`/`--no-manage-direct-messages`,
+  `--manage-ranks`/`--no-manage-ranks`,
+  `--manage-linked-peers`/`--no-manage-linked-peers`,
+  `--manage-welcome-messages`/`--no-manage-welcome-messages`), optional `--rank`,
+  optional `--invite-only`/`--no-invite-only`.
 - Required flags: `--bot` and exactly one chat reference.
 - From config: `--folder-name` default when resolving `--chat-name`;
   `telegram.invite_only` default. Under `invite_only`, verified bots

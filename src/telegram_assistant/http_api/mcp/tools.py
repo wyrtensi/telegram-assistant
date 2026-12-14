@@ -29,6 +29,7 @@ from telegram_assistant.chats import (
     get_admin_log,
     get_future_creator_after_leave,
     leave_chat,
+    migrate_chat_to_supergroup,
     parse_ttl,
     set_chat_archived,
     set_chat_photo,
@@ -103,6 +104,7 @@ from telegram_assistant.http_api.chats import (
     ChatDefaultRightsBody,
     ChatDeleteBody,
     ChatLeaveBody,
+    ChatMigrateBody,
     ChatPhotoDeleteBody,
     ChatPhotoSetBody,
     ChatSettingsBody,
@@ -160,6 +162,7 @@ from telegram_assistant.http_api.members import (
     MemberDemoteBody,
     MemberPromoteBody,
     MemberRestrictBody,
+    MemberSetRankBody,
     MemberUnbanBody,
     _build_member_pacer,
     _member_backend_or_503,
@@ -285,6 +288,7 @@ from telegram_assistant.members.service import (
     demote_member,
     promote_member,
     restrict_member,
+    set_member_rank,
     unban_member,
 )
 from telegram_assistant.messages import (
@@ -3151,9 +3155,13 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         join_request: bool | None = None,
         forum_enabled: bool | None = None,
         view_forum_as_messages: bool | None = None,
+        signatures_enabled: bool | None = None,
+        profiles_enabled: bool | None = None,
+        discussion_group: str | int | None = None,
+        unlink_discussion_group: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Toggle slowmode, noforwards, pre-history, participants_hidden, antispam, join_to_send, join_request, forum_enabled, or view_forum_as_messages."""
+        """Toggle slowmode, noforwards, pre-history, participants_hidden, antispam, join_to_send, join_request, forum_enabled, view_forum_as_messages, signatures, or discussion group."""
         request = _request(provider)
         try:
             body = ChatSettingsBody(
@@ -3172,6 +3180,10 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 join_request=join_request,
                 forum_enabled=forum_enabled,
                 view_forum_as_messages=view_forum_as_messages,
+                signatures_enabled=signatures_enabled,
+                profiles_enabled=profiles_enabled,
+                discussion_group=discussion_group,
+                unlink_discussion_group=unlink_discussion_group,
                 dry_run=dry_run,
             )
             backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
@@ -3198,8 +3210,13 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 join_request=body.join_request,
                 forum_enabled=body.forum_enabled,
                 view_forum_as_messages=body.view_forum_as_messages,
+                signatures_enabled=body.signatures_enabled,
+                profiles_enabled=body.profiles_enabled,
+                discussion_group=body.discussion_group,
+                unlink_discussion_group=body.unlink_discussion_group,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                resolver=resolver_optional(request),  # type: ignore[arg-type]
             )
             return result if isinstance(result, dict) else result.to_dict()
         except Exception as exc:
@@ -3361,6 +3378,20 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         send_inline: bool = True,
         embed_links: bool = True,
         send_polls: bool = True,
+        change_info: bool = False,
+        invite_users: bool = False,
+        pin_messages: bool = False,
+        manage_topics: bool = False,
+        send_photos: bool = False,
+        send_videos: bool = False,
+        send_roundvideos: bool = False,
+        send_audios: bool = False,
+        send_voices: bool = False,
+        send_docs: bool = False,
+        send_plain: bool = False,
+        edit_rank: bool = False,
+        send_reactions: bool = False,
+        manage_linked_peers: bool = False,
         force: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
@@ -3384,6 +3415,20 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 send_inline=send_inline,
                 embed_links=embed_links,
                 send_polls=send_polls,
+                change_info=change_info,
+                invite_users=invite_users,
+                pin_messages=pin_messages,
+                manage_topics=manage_topics,
+                send_photos=send_photos,
+                send_videos=send_videos,
+                send_roundvideos=send_roundvideos,
+                send_audios=send_audios,
+                send_voices=send_voices,
+                send_docs=send_docs,
+                send_plain=send_plain,
+                edit_rank=edit_rank,
+                send_reactions=send_reactions,
+                manage_linked_peers=manage_linked_peers,
                 force=force,
                 dry_run=dry_run,
             )
@@ -3423,6 +3468,20 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 send_inline=body.send_inline,
                 embed_links=body.embed_links,
                 send_polls=body.send_polls,
+                change_info=body.change_info,
+                invite_users=body.invite_users,
+                pin_messages=body.pin_messages,
+                manage_topics=body.manage_topics,
+                send_photos=body.send_photos,
+                send_videos=body.send_videos,
+                send_roundvideos=body.send_roundvideos,
+                send_audios=body.send_audios,
+                send_voices=body.send_voices,
+                send_docs=body.send_docs,
+                send_plain=body.send_plain,
+                edit_rank=body.edit_rank,
+                send_reactions=body.send_reactions,
+                manage_linked_peers=body.manage_linked_peers,
                 dry_run=body.dry_run,
                 protected_users=protected,
                 force=body.force,
@@ -3944,6 +4003,13 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         add_admins: bool = False,
         anonymous: bool = False,
         other: bool = True,
+        post_stories: bool = False,
+        edit_stories: bool = False,
+        delete_stories: bool = False,
+        manage_direct_messages: bool = False,
+        manage_ranks: bool = False,
+        manage_linked_peers: bool = False,
+        manage_welcome_messages: bool = False,
         rank: str = "bot",
         invite_only: bool | None = None,
         dry_run: bool = False,
@@ -3973,6 +4039,13 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 add_admins=add_admins,
                 anonymous=anonymous,
                 other=other,
+                post_stories=post_stories,
+                edit_stories=edit_stories,
+                delete_stories=delete_stories,
+                manage_direct_messages=manage_direct_messages,
+                manage_ranks=manage_ranks,
+                manage_linked_peers=manage_linked_peers,
+                manage_welcome_messages=manage_welcome_messages,
                 rank=rank,
                 invite_only=invite_only,
                 dry_run=dry_run,
@@ -4013,6 +4086,13 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 add_admins=body.add_admins,
                 anonymous=body.anonymous,
                 other=body.other,
+                post_stories=body.post_stories,
+                edit_stories=body.edit_stories,
+                delete_stories=body.delete_stories,
+                manage_direct_messages=body.manage_direct_messages,
+                manage_ranks=body.manage_ranks,
+                manage_linked_peers=body.manage_linked_peers,
+                manage_welcome_messages=body.manage_welcome_messages,
                 rank=body.rank,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
@@ -4136,6 +4216,13 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         add_admins: bool = False,
         anonymous: bool = False,
         other: bool = True,
+        post_stories: bool = False,
+        edit_stories: bool = False,
+        delete_stories: bool = False,
+        manage_direct_messages: bool = False,
+        manage_ranks: bool = False,
+        manage_linked_peers: bool = False,
+        manage_welcome_messages: bool = False,
         rank: str = "admin",
         dry_run: bool = False,
     ) -> dict[str, Any]:
@@ -4162,6 +4249,13 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 add_admins=add_admins,
                 anonymous=anonymous,
                 other=other,
+                post_stories=post_stories,
+                edit_stories=edit_stories,
+                delete_stories=delete_stories,
+                manage_direct_messages=manage_direct_messages,
+                manage_ranks=manage_ranks,
+                manage_linked_peers=manage_linked_peers,
+                manage_welcome_messages=manage_welcome_messages,
                 rank=rank,
                 dry_run=dry_run,
             )
@@ -4196,8 +4290,86 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 add_admins=body.add_admins,
                 anonymous=body.anonymous,
                 other=body.other,
+                post_stories=body.post_stories,
+                edit_stories=body.edit_stories,
+                delete_stories=body.delete_stories,
+                manage_direct_messages=body.manage_direct_messages,
+                manage_ranks=body.manage_ranks,
+                manage_linked_peers=body.manage_linked_peers,
+                manage_welcome_messages=body.manage_welcome_messages,
                 rank=body.rank,
                 dry_run=body.dry_run,
+                authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_members_set_rank",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_members_set_rank(
+        user: str,
+        rank: str = "",
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Set or clear a custom participant rank/title in a chat (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = MemberSetRankBody(
+                user=user,
+                rank=rank,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                force=force,
+                dry_run=dry_run,
+            )
+            backend = _member_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            protected = (
+                protected_user_set(
+                    config=config.telegram,
+                    plugins=getattr(request.app.state, "plugin_registry", None),
+                )
+                if config is not None and getattr(config, "telegram", None) is not None
+                else set()
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await set_member_rank(
+                backend=backend,
+                chat_id=resolved_chat_id,
+                user=body.user,
+                rank=body.rank,
+                dry_run=body.dry_run,
+                protected_users=protected,
+                force=body.force,
                 authorizer=authorizer,
                 rate_gate=rate_gate,
                 account_id=account_id,
@@ -4309,6 +4481,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         allow_send_voices: bool | None = None,
         allow_send_roundvideos: bool | None = None,
         allow_send_plain: bool | None = None,
+        allow_send_reactions: bool | None = None,
+        allow_edit_rank: bool | None = None,
+        allow_manage_linked_peers: bool | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Update default member permissions for a chat (WRITE-gated, preserves unspecified flags)."""
@@ -4340,6 +4515,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 allow_send_voices=allow_send_voices,
                 allow_send_roundvideos=allow_send_roundvideos,
                 allow_send_plain=allow_send_plain,
+                allow_send_reactions=allow_send_reactions,
+                allow_edit_rank=allow_edit_rank,
+                allow_manage_linked_peers=allow_manage_linked_peers,
                 dry_run=dry_run,
             )
             backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
@@ -4376,6 +4554,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 allow_send_voices=body.allow_send_voices,
                 allow_send_roundvideos=body.allow_send_roundvideos,
                 allow_send_plain=body.allow_send_plain,
+                allow_send_reactions=body.allow_send_reactions,
+                allow_edit_rank=body.allow_edit_rank,
+                allow_manage_linked_peers=body.allow_manage_linked_peers,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
             )
@@ -4740,6 +4921,54 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             result = await delete_chat(
                 resolved_chat_id,
                 force=body.force,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_migrate_to_supergroup",
+        annotations=WRITE_DESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_chats_migrate_to_supergroup(
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Irreversibly upgrade a legacy basic group to a supergroup (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = ChatMigrateBody(
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await migrate_chat_to_supergroup(
+                resolved_chat_id,
                 backend=backend,
                 dry_run=body.dry_run,
                 authorizer=authorizer,

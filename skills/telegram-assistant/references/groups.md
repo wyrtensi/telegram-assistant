@@ -110,9 +110,10 @@ apply to every command here.
 - Required flags: exactly one chat reference and `--new-title`.
 - From config: `--folder-name` default when resolving `--chat-name`.
 - Temp file: no.
-- Automation: none — WRITE-gated state change (**supergroups/channels only**
-  via `channels.EditTitleRequest`; legacy `basic_group` is not supported). Run
-  `--dry-run` first (resolves + validates without renaming), show the plan,
+- Automation: none — WRITE-gated state change (supports both
+  supergroups/channels via `channels.EditTitleRequest` and legacy `basic_group`
+  chats via `messages.EditChatTitleRequest`). Run `--dry-run` first (resolves
+  + validates without renaming), show the plan,
   wait for confirmation, then run without `--dry-run`. Map «переименуй чат X в
   "Новое название"» → `--entity X --new-title "Новое название"`. The
   operation is idempotent on the target title — replaying the same rename

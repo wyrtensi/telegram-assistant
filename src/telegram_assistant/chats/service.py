@@ -261,6 +261,10 @@ class ChatSettingsResult(BaseModel):
     join_request: bool | None = None
     forum_enabled: bool | None = None
     view_forum_as_messages: bool | None = None
+    signatures_enabled: bool | None = None
+    profiles_enabled: bool | None = None
+    discussion_group: str | int | None = None
+    unlink_discussion_group: bool | None = None
     applied: list[str]
 
     def to_dict(self) -> dict[str, Any]:
@@ -287,6 +291,9 @@ DEFAULT_BANNED_RIGHT_FIELDS: tuple[str, ...] = (
     "send_voices",
     "send_roundvideos",
     "send_plain",
+    "send_reactions",
+    "edit_rank",
+    "manage_linked_peers",
 )
 
 
@@ -393,6 +400,18 @@ class DeleteChatResult(BaseModel):
         return self.model_dump(mode="json")
 
 
+class MigrateChatResult(BaseModel):
+    """Outcome of :func:`migrate_chat_to_supergroup`."""
+
+    chat_id: int
+    new_chat_id: int
+    migrated: bool = True
+    status: str = "migrated"
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
 class ChatManageBackend(Protocol):
     """Telethon-facing surface for chat management WRITE/READ operations."""
 
@@ -421,6 +440,20 @@ class ChatManageBackend(Protocol):
     async def set_view_forum_as_messages(
         self, *, chat_id: int, enabled: bool
     ) -> None: ...
+
+    async def set_signatures(
+        self,
+        *,
+        chat_id: int,
+        signatures_enabled: bool | None = None,
+        profiles_enabled: bool | None = None,
+    ) -> None: ...
+
+    async def set_discussion_group(
+        self, *, chat_id: int, group_ref: str | int | None
+    ) -> None: ...
+
+    async def migrate_to_supergroup(self, *, chat_id: int) -> int: ...
 
     async def set_default_banned_rights(
         self, *, chat_id: int, allowed: Mapping[str, bool]
@@ -554,6 +587,10 @@ async def set_chat_settings(
     join_request: bool | None = None,
     forum_enabled: bool | None = None,
     view_forum_as_messages: bool | None = None,
+    signatures_enabled: bool | None = None,
+    profiles_enabled: bool | None = None,
+    discussion_group: str | int | None = None,
+    unlink_discussion_group: bool = False,
     dry_run: bool = False,
     authorizer: Authorizer | None = None,
     resolver: EntityResolver | None = None,
@@ -573,11 +610,39 @@ async def set_chat_settings(
             "set_view_forum_as_messages",
         ),
     )
-    if slowmode_seconds is None and all(val is None for _, val, _ in bool_settings):
+    if discussion_group is not None and unlink_discussion_group:
+        raise ValueError(
+            "discussion_group and unlink_discussion_group are mutually exclusive"
+        )
+    normalized_discussion_group: str | int | None = None
+    if discussion_group is not None:
+        if isinstance(discussion_group, bool):
+            raise ValueError(
+                "discussion_group must be a supergroup chat_id or non-empty reference"
+            )
+        if isinstance(discussion_group, int):
+            normalized_discussion_group = discussion_group
+        else:
+            text_group = str(discussion_group).strip()
+            if not text_group:
+                raise ValueError("discussion_group must not be empty")
+            normalized_discussion_group = (
+                int(text_group) if text_group.lstrip("-").isdigit() else text_group
+            )
+    if (
+        slowmode_seconds is None
+        and signatures_enabled is None
+        and profiles_enabled is None
+        and normalized_discussion_group is None
+        and not unlink_discussion_group
+        and all(val is None for _, val, _ in bool_settings)
+    ):
         raise ValueError(
             "set_chat_settings requires at least one of slowmode_seconds, "
             "noforwards, hidden_prehistory, participants_hidden, antispam, "
-            "join_to_send, join_request, forum_enabled, or view_forum_as_messages"
+            "join_to_send, join_request, forum_enabled, view_forum_as_messages, "
+            "signatures_enabled, profiles_enabled, discussion_group, or "
+            "unlink_discussion_group"
         )
     if slowmode_seconds is not None:
         if isinstance(slowmode_seconds, bool) or slowmode_seconds < 0:
@@ -600,6 +665,17 @@ async def set_chat_settings(
         for name, val, _ in bool_settings:
             if val is not None:
                 planned.append(f"set {name}={val} on chat {chat_id}")
+        if signatures_enabled is not None or profiles_enabled is not None:
+            planned.append(
+                f"set signatures_enabled={signatures_enabled}, "
+                f"profiles_enabled={profiles_enabled} on channel {chat_id}"
+            )
+        if normalized_discussion_group is not None:
+            planned.append(
+                f"link discussion group {normalized_discussion_group!r} to channel {chat_id}"
+            )
+        elif unlink_discussion_group:
+            planned.append(f"unlink discussion group from channel {chat_id}")
         return _chat_dry_run_envelope(
             command="chats.set_settings",
             would=f"Update settings for chat {chat_id}",
@@ -614,6 +690,10 @@ async def set_chat_settings(
                 "join_request": join_request,
                 "forum_enabled": forum_enabled,
                 "view_forum_as_messages": view_forum_as_messages,
+                "signatures_enabled": signatures_enabled,
+                "profiles_enabled": profiles_enabled,
+                "discussion_group": normalized_discussion_group,
+                "unlink_discussion_group": unlink_discussion_group or None,
             },
             planned_actions=planned,
             warnings=warnings,
@@ -632,6 +712,42 @@ async def set_chat_settings(
                 )
             await method(chat_id=chat_id, enabled=val)
             applied.append(name)
+    if signatures_enabled is not None or profiles_enabled is not None:
+        sig_method = getattr(backend, "set_signatures", None)
+        if not callable(sig_method):
+            raise NotImplementedError(
+                "chat manage backend does not implement set_signatures"
+            )
+        await sig_method(
+            chat_id=chat_id,
+            signatures_enabled=signatures_enabled,
+            profiles_enabled=profiles_enabled,
+        )
+        if signatures_enabled is not None:
+            applied.append("signatures_enabled")
+        if profiles_enabled is not None:
+            applied.append("profiles_enabled")
+    if normalized_discussion_group is not None:
+        disc_method = getattr(backend, "set_discussion_group", None)
+        if not callable(disc_method):
+            raise NotImplementedError(
+                "chat manage backend does not implement set_discussion_group"
+            )
+        resolved_group_ref: str | int = normalized_discussion_group
+        if resolver is not None and isinstance(normalized_discussion_group, str):
+            resolved_group_ref = (
+                await resolver.resolve(normalized_discussion_group)
+            ).chat_id
+        await disc_method(chat_id=chat_id, group_ref=resolved_group_ref)
+        applied.append("discussion_group")
+    elif unlink_discussion_group:
+        disc_method = getattr(backend, "set_discussion_group", None)
+        if not callable(disc_method):
+            raise NotImplementedError(
+                "chat manage backend does not implement set_discussion_group"
+            )
+        await disc_method(chat_id=chat_id, group_ref=None)
+        applied.append("unlink_discussion_group")
 
     return ChatSettingsResult(
         chat_id=chat_id,
@@ -644,6 +760,10 @@ async def set_chat_settings(
         join_request=join_request,
         forum_enabled=forum_enabled,
         view_forum_as_messages=view_forum_as_messages,
+        signatures_enabled=signatures_enabled,
+        profiles_enabled=profiles_enabled,
+        discussion_group=normalized_discussion_group,
+        unlink_discussion_group=True if unlink_discussion_group else None,
         applied=applied,
     )
 
@@ -671,6 +791,9 @@ async def set_default_banned_rights(
     allow_send_voices: bool | None = None,
     allow_send_roundvideos: bool | None = None,
     allow_send_plain: bool | None = None,
+    allow_send_reactions: bool | None = None,
+    allow_edit_rank: bool | None = None,
+    allow_manage_linked_peers: bool | None = None,
     dry_run: bool = False,
     authorizer: Authorizer | None = None,
     resolver: EntityResolver | None = None,
@@ -696,6 +819,9 @@ async def set_default_banned_rights(
         ("send_voices", allow_send_voices),
         ("send_roundvideos", allow_send_roundvideos),
         ("send_plain", allow_send_plain),
+        ("send_reactions", allow_send_reactions),
+        ("edit_rank", allow_edit_rank),
+        ("manage_linked_peers", allow_manage_linked_peers),
     )
     allowed: dict[str, bool] = {}
     for field_name, val in raw_flags:
@@ -1097,6 +1223,46 @@ async def delete_chat(
     return DeleteChatResult(chat_id=chat_id, deleted=True, status="deleted")
 
 
+async def migrate_chat_to_supergroup(
+    chat_ref: int | str,
+    *,
+    backend: ChatManageBackend,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> MigrateChatResult | dict[str, Any]:
+    """Irreversibly upgrade a legacy basic group to a supergroup (WRITE-gated)."""
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        return _chat_dry_run_envelope(
+            command="chats.migrate_to_supergroup",
+            would=f"Migrate basic group {chat_id} to a supergroup",
+            resolved={"chat_id": chat_id},
+            planned_actions=[
+                f"migrate basic group {chat_id} to a supergroup via MigrateChatRequest"
+            ],
+            warnings=[
+                "migrating a basic group to a supergroup is irreversible and assigns a new -100<channel_id> supergroup ID"
+            ],
+        )
+
+    method = getattr(backend, "migrate_to_supergroup", None)
+    if not callable(method):
+        raise NotImplementedError(
+            "chat manage backend does not implement migrate_to_supergroup"
+        )
+    new_chat_id = int(await method(chat_id=chat_id))
+    return MigrateChatResult(
+        chat_id=chat_id,
+        new_chat_id=new_chat_id,
+        migrated=True,
+        status="migrated",
+    )
+
+
 __all__ = [
     "ALLOWED_CHAT_PHOTO_EXTENSIONS",
     "CHAT_KINDS",
@@ -1116,6 +1282,7 @@ __all__ = [
     "EditChatAboutResult",
     "FutureCreatorResult",
     "LeaveChatResult",
+    "MigrateChatResult",
     "TransferOwnershipResult",
     "decode_chat_photo_base64",
     "delete_chat",
@@ -1125,6 +1292,7 @@ __all__ = [
     "get_future_creator_after_leave",
     "inspect_chat",
     "leave_chat",
+    "migrate_chat_to_supergroup",
     "set_chat_archived",
     "set_chat_photo",
     "set_chat_settings",

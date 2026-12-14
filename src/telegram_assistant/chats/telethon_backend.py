@@ -755,6 +755,149 @@ class TelethonChatManageBackend:
             )
         )
 
+    async def set_signatures(
+        self,
+        *,
+        chat_id: int,
+        signatures_enabled: bool | None = None,
+        profiles_enabled: bool | None = None,
+    ) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerChat", "InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} does not support channel signatures "
+                f"(resolved to {kind}); supergroup/channel required"
+            )
+
+        eff_signatures = signatures_enabled
+        eff_profiles = profiles_enabled
+        if (eff_signatures is None) != (eff_profiles is None):
+            fetched = await self._call_rpc(
+                functions.channels.GetFullChannelRequest(channel=peer),
+                not_modified_markers=(),
+            )
+            full = getattr(fetched, "full_chat", None)
+            entity = (
+                _shallow_for(fetched, full, "chats")
+                if full is not None
+                else next(iter(getattr(fetched, "chats", None) or ()), None)
+            )
+            if eff_signatures is None:
+                eff_signatures = bool(getattr(entity, "signatures", False))
+            if eff_profiles is None:
+                eff_profiles = bool(getattr(entity, "signature_profiles", False))
+
+        await self._call_rpc(
+            functions.channels.ToggleSignaturesRequest(
+                channel=peer,
+                signatures_enabled=bool(eff_signatures),
+                profiles_enabled=bool(eff_profiles),
+            )
+        )
+
+    async def set_discussion_group(
+        self, *, chat_id: int, group_ref: str | int | None
+    ) -> None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerChat", "InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} cannot configure a discussion group "
+                f"(resolved to {kind}); channel required"
+            )
+
+        if group_ref is None:
+            group_peer: Any = types.InputChannelEmpty()
+        else:
+            ref: str | int = group_ref
+            if isinstance(ref, str) and ref.strip().lstrip("-").isdigit():
+                ref = int(ref.strip())
+            try:
+                group_peer = await self._client.get_input_entity(ref)
+            except Exception as exc:
+                self._raise_translated(exc)
+            group_kind = type(group_peer).__name__
+            if group_kind == "InputPeerChat":
+                raise ValueError(
+                    "discussion group must be a supergroup, not a basic group; "
+                    "run `chats migrate-to-supergroup` first"
+                )
+            if group_kind in {"InputPeerUser", "InputPeerSelf"}:
+                raise ValueError(
+                    f"discussion group {group_ref!r} is not a supergroup "
+                    f"(resolved to {group_kind})"
+                )
+
+        await self._call_rpc(
+            functions.channels.SetDiscussionGroupRequest(
+                broadcast=peer,
+                group=group_peer,
+            )
+        )
+
+    async def migrate_to_supergroup(self, *, chat_id: int) -> int:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind == "InputPeerChannel":
+            raise ValueError(
+                f"chat {chat_id} is already a supergroup or channel (resolved to {kind})"
+            )
+        if kind != "InputPeerChat":
+            raise ValueError(
+                f"chat {chat_id} is not a basic group and cannot be migrated "
+                f"(resolved to {kind})"
+            )
+
+        result = await self._call_rpc(
+            functions.messages.MigrateChatRequest(chat_id=peer.chat_id),
+            not_modified_markers=(),
+        )
+        chats = list(getattr(result, "chats", None) or ())
+        target = next(
+            (
+                c
+                for c in chats
+                if type(c).__name__ == "Channel" and getattr(c, "id", None) is not None
+            ),
+            None,
+        )
+        if target is None:
+            target = next(
+                (
+                    c
+                    for c in chats
+                    if getattr(c, "id", None) is not None
+                    and (
+                        getattr(c, "megagroup", False)
+                        or getattr(c, "access_hash", None) is not None
+                    )
+                ),
+                None,
+            )
+        if target is None:
+            target = next(
+                (
+                    c
+                    for c in chats
+                    if getattr(c, "id", None) is not None
+                    and not getattr(c, "deactivated", False)
+                    and int(getattr(c, "id", 0)) != int(peer.chat_id)
+                ),
+                None,
+            )
+        if target is None:
+            raise RuntimeError(
+                f"Telegram did not return a migrated supergroup channel for chat {chat_id}"
+            )
+        return int(f"-100{abs(int(target.id))}")
+
     async def set_default_banned_rights(
         self, *, chat_id: int, allowed: Mapping[str, bool]
     ) -> dict[str, Any] | None:
