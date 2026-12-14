@@ -1,8 +1,30 @@
 # `topics` — extraction rules and scenarios
 
-Part of the telegram-assistant skill: the confirmation policy, the 11-step
-algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
-`telegram.access` rules in [SKILL.md](../SKILL.md) apply to every command here.
+Part of the telegram-assistant skill: the confirmation policy, 11-step
+algorithm, protected accounts, `/tmp` rules, exit codes, and shared
+`--chat-name` vs `--entity` / `telegram.access` rules in [SKILL.md](../SKILL.md)
+apply to every command here.
+
+## Contents
+
+- [Extraction and flag rules](#extraction-and-flag-rules)
+  - [`topics` / `list`](#topics--list)
+  - [`topics` / `create`](#topics--create)
+  - [`topics` / `bulk-create`](#topics--bulk-create)
+  - [`topics` / `close`](#topics--close)
+  - [`topics` / `open`](#topics--open)
+  - [`topics` / `rename`](#topics--rename)
+  - [`topics` / `edit`](#topics--edit)
+  - [`topics` / `pin`](#topics--pin)
+  - [`topics` / `delete`](#topics--delete)
+  - [`topics` / `toggle-general`](#topics--toggle-general)
+- [Scenarios](#scenarios)
+  - [`topics create`](#topics-create)
+  - [`topics bulk-create`](#topics-bulk-create)
+  - [`topics close`](#topics-close)
+  - [`topics open`](#topics-open)
+  - [`topics rename`](#topics-rename)
+  - [`topics list` / `edit` / `pin` / `delete` / `toggle-general`](#topics-list--edit--pin--delete--toggle-general)
 
 ## Extraction and flag rules
 

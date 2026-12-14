@@ -1,8 +1,22 @@
 # `folders` — extraction rules and scenarios
 
-Part of the telegram-assistant skill: the confirmation policy, the 11-step
-algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
-`telegram.access` rules in [SKILL.md](../SKILL.md) apply to every command here.
+Part of the telegram-assistant skill: the confirmation policy, 11-step
+algorithm, protected accounts, `/tmp` rules, exit codes, and shared
+`--chat-name` vs `--entity` / `telegram.access` rules in [SKILL.md](../SKILL.md)
+apply to every command here.
+
+## Contents
+
+- [Extraction and flag rules](#extraction-and-flag-rules)
+  - [`folders` / `inspect`](#folders--inspect)
+  - [`folders` / `unread`](#folders--unread)
+  - [`folders` / `add-chat`](#folders--add-chat)
+  - [`folders` / `remove-chat`](#folders--remove-chat)
+- [Scenarios](#scenarios)
+  - [`folders inspect`](#folders-inspect)
+  - [`folders unread`](#folders-unread)
+  - [`folders add-chat`](#folders-add-chat)
+  - [`folders remove-chat`](#folders-remove-chat)
 
 ## Extraction and flag rules
 

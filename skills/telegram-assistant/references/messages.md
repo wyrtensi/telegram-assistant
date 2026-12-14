@@ -1,8 +1,24 @@
 # `messages` (recent, react, forward, delete, edit, pin, unpin, download, search) — extraction rules and scenarios
 
-Part of the telegram-assistant skill: the confirmation policy, the 11-step
-algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
-`telegram.access` rules in [SKILL.md](../SKILL.md) apply to every command here.
+Part of the telegram-assistant skill: the confirmation policy, 11-step
+algorithm, protected accounts, `/tmp` rules, exit codes, and shared
+`--chat-name` vs `--entity` / `telegram.access` rules in [SKILL.md](../SKILL.md)
+apply to every command here.
+
+## Contents
+
+- [Extraction and flag rules](#extraction-and-flag-rules)
+  - [`messages` / `recent`](#messages--recent)
+  - [`messages` / `react`](#messages--react)
+  - [`messages` / `forward`](#messages--forward)
+  - [`messages` / `delete`](#messages--delete)
+  - [`messages` / `edit`](#messages--edit)
+  - [`messages` / `pin`](#messages--pin)
+  - [`messages` / `unpin`](#messages--unpin)
+  - [`messages` / `download`](#messages--download)
+  - [`messages` / `search`](#messages--search)
+- [Scenarios](#scenarios)
+  - [`messages recent`](#messages-recent)
 
 ## Extraction and flag rules
 

@@ -250,6 +250,28 @@ def test_skill_reference_links_exist(skill_text: str) -> None:
     assert links, "SKILL.md must index reference files under references/"
     missing = [rel for rel in links if not (SKILL_PATH.parent / rel).exists()]
     assert not missing, f"SKILL.md links to missing reference files: {missing}"
+    on_disk = {
+        f"references/{p.name}"
+        for p in sorted((SKILL_PATH.parent / "references").glob("*.md"))
+    }
+    orphans = sorted(on_disk - set(links))
+    assert not orphans, f"Unindexed reference files under references/: {orphans}"
+
+
+def test_skill_progressive_disclosure_budgets(skill_text: str) -> None:
+    line_count = len(skill_text.splitlines())
+    assert line_count <= 500, (
+        f"SKILL.md should stay <= 500 lines for progressive disclosure (got {line_count})"
+    )
+    missing_toc: list[str] = []
+    for ref in sorted((SKILL_PATH.parent / "references").glob("*.md")):
+        ref_text = ref.read_text(encoding="utf-8")
+        if len(ref_text.splitlines()) > 100 and "## Contents" not in ref_text:
+            missing_toc.append(ref.name)
+    assert not missing_toc, (
+        "Reference files longer than 100 lines must include a `## Contents` TOC: "
+        f"{missing_toc}"
+    )
 
 
 def test_every_skill_catalog_entry_has_per_pair_section(

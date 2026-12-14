@@ -1,8 +1,25 @@
 # `groups` — extraction rules and scenarios
 
-Part of the telegram-assistant skill: the confirmation policy, the 11-step
-algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
-`telegram.access` rules in [SKILL.md](../SKILL.md) apply to every command here.
+Part of the telegram-assistant skill: the confirmation policy, 11-step
+algorithm, protected accounts, `/tmp` rules, exit codes, and shared
+`--chat-name` vs `--entity` / `telegram.access` rules in [SKILL.md](../SKILL.md)
+apply to every command here.
+
+## Contents
+
+- [Extraction and flag rules](#extraction-and-flag-rules)
+  - [`groups` / `create`](#groups--create)
+  - [`groups` / `set-layout`](#groups--set-layout)
+  - [`groups` / `get-layout`](#groups--get-layout)
+  - [`groups` / `rename`](#groups--rename)
+  - [`groups` / `backfill-admins`](#groups--backfill-admins)
+  - [`groups` / `backfill-bots`](#groups--backfill-bots)
+- [Scenarios](#scenarios)
+  - [`groups create`](#groups-create)
+  - [`groups set-layout`](#groups-set-layout)
+  - [`groups get-layout`](#groups-get-layout)
+  - [`groups rename`](#groups-rename)
+  - [`groups backfill-admins` / `groups backfill-bots`](#groups-backfill-admins--groups-backfill-bots)
 
 ## Extraction and flag rules
 
@@ -12,8 +29,10 @@ algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
   lists (`--manager` is an alias for `--member` — same regular-member
   role, just a separate bucket), optional `--contact "<phone>|<name>"`
   entries (repeatable) for users only reachable by phone, optional
-  `--about`, optional `--invite-only` (anti-ban mode: skip direct phone
-  imports/invites and rely on invite links), optional
+  `--about`, optional `--reserve-admin` / `--reserve-member` / `--no-reserve`,
+  optional `--no-invite-link`, `--no-topics`, `--skip-folder`,
+  optional `--invite-only` / `--no-invite-only` (anti-ban mode: skip direct
+  phone imports/invites and rely on invite links), optional
   `--topics-layout` (`list` or `tabs`) when the human names how topics
   should open. `--external-ref` is the generic idempotency anchor;
   `--planfix-task-id` is a backward-compat alias that maps onto it.
@@ -91,9 +110,10 @@ algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
 - Required flags: exactly one chat reference and `--new-title`.
 - From config: `--folder-name` default when resolving `--chat-name`.
 - Temp file: no.
-- Automation: none — WRITE-gated state change. Run `--dry-run` first
-  (resolves + validates without renaming), show the plan, wait for
-  confirmation, then run without `--dry-run`. Map «переименуй чат X в
+- Automation: none — WRITE-gated state change (**supergroups/channels only**
+  via `channels.EditTitleRequest`; legacy `basic_group` is not supported). Run
+  `--dry-run` first (resolves + validates without renaming), show the plan,
+  wait for confirmation, then run without `--dry-run`. Map «переименуй чат X в
   "Новое название"» → `--entity X --new-title "Новое название"`. The
   operation is idempotent on the target title — replaying the same rename
   completes immediately; a different title is a fresh operation.
