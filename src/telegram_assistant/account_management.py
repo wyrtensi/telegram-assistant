@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 import os
@@ -13,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 import yaml
-from filelock import FileLock
+from filelock import AsyncFileLock, FileLock
 
 from telegram_assistant.config.loader import CWD_CONFIG_PATH, resolve_config_path
 from telegram_assistant.config.models import AppConfig
@@ -297,18 +296,8 @@ async def add_account(
     if dry_run:
         return await perform()
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock = FileLock(str(path) + ".lock", thread_local=False)
-    acquiring = asyncio.create_task(asyncio.to_thread(lock.acquire))
-    try:
-        await asyncio.shield(acquiring)
-    except asyncio.CancelledError:
-        await acquiring
-        lock.release()
-        raise
-    try:
+    async with AsyncFileLock(str(path) + ".lock"):
         return await perform()
-    finally:
-        lock.release()
 
 
 def modify_account(

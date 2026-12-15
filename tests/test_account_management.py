@@ -322,3 +322,40 @@ async def test_source_bundle_cannot_contain_destination_storage(tmp_path):
     with pytest.raises(ValueError,match='outside'):
         await add_account('test',source=tmp_path,accounts_dir=tmp_path/'accounts',config=tmp_path/'config.yml',dry_run=True)
     assert not (tmp_path/'accounts').exists()
+
+
+def test_async_concurrent_imports_single_worker_executor_no_deadlock(tmp_path, monkeypatch):
+    from telegram_assistant.telegram_client import session_import
+
+    config, _ = bootstrap(tmp_path)
+    source = tmp_path / "input.session"
+    source.write_bytes(b"synthetic")
+
+    async def importer(src, dest, **kwargs):
+        await asyncio.sleep(0.02)
+        dest.write_bytes(b"session")
+
+    monkeypatch.setattr(session_import, "import_session", importer)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            loop.set_default_executor(pool)
+            return await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        add_account(
+                            name,
+                            config=config,
+                            accounts_dir=tmp_path / "accounts",
+                            source=source,
+                        )
+                        for name in ("second", "third")
+                    )
+                ),
+                timeout=3,
+            )
+
+    assert len(asyncio.run(run())) == 2
+    data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    assert set(data["accounts"]) == {"first", "second", "third"}
