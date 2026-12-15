@@ -15,7 +15,9 @@ import typer
 
 from telegram_assistant import __version__
 from telegram_assistant.cli.accounts import accounts_app
+from telegram_assistant.cli.messages_extras import register_message_extras_commands
 from telegram_assistant.cli.profile_dialogs import dialogs_app, profile_app
+from telegram_assistant.cli.stories import stories_app
 from telegram_assistant.cli.watcher import watcher_app
 from telegram_assistant.config import AppConfig, ConfigError, load_config
 from telegram_assistant.health import collect_health, default_database_path
@@ -93,8 +95,11 @@ _ROLE_READ_COMMANDS = {
     ("invites", "requests"),
     ("members", "list"),
     ("messages", "recent"),
+    ("messages", "scheduled-list"),
     ("messages", "search"),
+    ("messages", "transcribe"),
     ("profile", "get"),
+    ("stories", "list"),
     ("topics", "list"),
 }
 
@@ -291,6 +296,7 @@ def _effective_config(config_path: Path | None) -> AppConfig:
 app.add_typer(accounts_app, name="accounts")
 app.add_typer(profile_app, name="profile")
 app.add_typer(dialogs_app, name="dialogs")
+app.add_typer(stories_app, name="stories")
 app.add_typer(watcher_app, name="watcher")
 
 
@@ -6386,6 +6392,7 @@ def chats_migrate_to_supergroup(
 
 messages_app = typer.Typer(help="Send messages and service commands.", no_args_is_help=True)
 app.add_typer(messages_app, name="messages")
+register_message_extras_commands(messages_app)
 
 
 def _build_message_backends(config_path: Path | None):
@@ -6550,6 +6557,46 @@ def messages_send(
         "![](photo.png) targets alike. Only valid with --rich-markdown.",
         exists=False,
     ),
+    parse_mode: str | None = typer.Option(
+        None,
+        "--parse-mode",
+        help="Formatting mode for plain --text or media captions: plain, md, markdown, or html.",
+    ),
+    silent: bool = typer.Option(
+        False,
+        "--silent",
+        help="Send the message silently without notification sound.",
+    ),
+    link_preview: bool = typer.Option(
+        True,
+        "--link-preview/--no-link-preview",
+        help="Enable or disable web page link previews for plain text sends.",
+    ),
+    voice: bool = typer.Option(
+        False,
+        "--voice",
+        help="Send a single audio attachment as a Telegram voice note (auto-converts via ffmpeg when available).",
+    ),
+    video_note: bool = typer.Option(
+        False,
+        "--video-note",
+        help="Send a single video attachment as a round Telegram video note.",
+    ),
+    force_document: bool = typer.Option(
+        False,
+        "--force-document",
+        help="Send attachment(s) uncompressed as raw document files.",
+    ),
+    spoiler: bool = typer.Option(
+        False,
+        "--spoiler",
+        help="Hide photo/video attachment(s) behind a Telegram media spoiler.",
+    ),
+    invert_media: bool = typer.Option(
+        False,
+        "--invert-media",
+        help="Place the caption text above media attachments.",
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -6586,6 +6633,7 @@ def messages_send(
         make_url_downloader,
         mass_send_message,
         media_grouping_default,
+        normalize_parse_mode,
         parse_delay,
         parse_schedule_at,
         redact_message_text,
@@ -6649,13 +6697,55 @@ def messages_send(
 
     # Media, scheduling, and reply threading are targeted-only; mass mode
     # iterates many chats and has no single attachment/schedule/reply semantics.
-    if is_mass and (has_attachments or has_schedule_input or reply_to is not None):
+    if is_mass and (
+        has_attachments
+        or has_schedule_input
+        or reply_to is not None
+        or voice
+        or video_note
+        or force_document
+        or spoiler
+        or invert_media
+        or parse_mode is not None
+        or silent
+        or link_preview is False
+    ):
         typer.echo(
-            "--file/--file-url/--schedule-at/--delay/--reply-to are only supported "
-            "for targeted sends, not mass mode",
+            "--file/--file-url/--schedule-at/--delay/--reply-to/--voice/--video-note/"
+            "--force-document/--spoiler/--invert-media/--parse-mode/--silent/--no-link-preview "
+            "are only supported for targeted sends, not mass mode",
             err=True,
         )
         raise typer.Exit(code=2)
+    try:
+        normalized_parse_mode = normalize_parse_mode(parse_mode)
+        total_att = len(files) + len(file_urls)
+        if rich_input is not None:
+            if normalized_parse_mode is not None:
+                raise ValueError("--parse-mode cannot be combined with --rich-markdown")
+            if link_preview is False:
+                raise ValueError("--no-link-preview cannot be combined with --rich-markdown")
+            if voice or video_note or force_document or spoiler or invert_media:
+                raise ValueError(
+                    "--voice/--video-note/--force-document/--spoiler/--invert-media "
+                    "cannot be combined with --rich-markdown"
+                )
+        if voice and video_note:
+            raise ValueError("--voice and --video-note are mutually exclusive")
+        if (voice or video_note) and force_document:
+            raise ValueError("--force-document cannot be combined with --voice or --video-note")
+        if voice and spoiler:
+            raise ValueError("--spoiler cannot be combined with --voice")
+        if (voice or video_note or force_document or spoiler or invert_media) and total_att == 0:
+            raise ValueError(
+                "--voice/--video-note/--force-document/--spoiler/--invert-media "
+                "require at least one --file/--file-url attachment"
+            )
+        if (voice or video_note) and total_att != 1:
+            raise ValueError("--voice and --video-note require exactly one attachment")
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
     if reply_to is not None and reply_to <= 0:
         typer.echo("--reply-to must be a positive integer", err=True)
         raise typer.Exit(code=2)
@@ -6928,6 +7018,14 @@ def messages_send(
                 "operation_id": operation_id,
                 "files": list(files),
                 "file_urls": list(file_urls),
+                "parse_mode": normalized_parse_mode,
+                "silent": silent,
+                "link_preview": link_preview,
+                "voice_note": voice,
+                "video_note": video_note,
+                "force_document": force_document,
+                "spoiler": spoiler,
+                "invert_media": invert_media,
                 "schedule_at": (
                     resolved_schedule_at.isoformat()
                     if resolved_schedule_at is not None
@@ -7039,6 +7137,14 @@ def messages_send(
                 media_grouping=effective_media_grouping,
                 media_groups=rich_input.choices if rich_input is not None else (),
                 rich_files=rich_input.files if rich_input is not None else (),
+                parse_mode=normalized_parse_mode,
+                silent=silent,
+                link_preview=link_preview,
+                voice_note=voice,
+                video_note=video_note,
+                force_document=force_document,
+                spoiler=spoiler,
+                invert_media=invert_media,
             )
             result_single, op = await send_message(
                 backend=message_backend,

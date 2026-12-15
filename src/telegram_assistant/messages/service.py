@@ -464,6 +464,71 @@ class MessageReadBackend(Protocol):
         ...
 
 
+VALID_PARSE_MODES: tuple[str, ...] = ("plain", "md", "markdown", "html")
+
+
+def normalize_parse_mode(value: str | None) -> str | None:
+    """Validate and normalize a plain-text parse mode (`plain`/`md`/`markdown`/`html`)."""
+    if value is None:
+        return None
+    cleaned = value.strip().lower()
+    if not cleaned or cleaned == "plain":
+        return None
+    if cleaned in ("md", "markdown"):
+        return "md"
+    if cleaned == "html":
+        return "html"
+    raise ValueError(
+        f"unsupported parse_mode {value!r}; expected one of: {', '.join(VALID_PARSE_MODES)}"
+    )
+
+
+def _validate_send_options(request: SendMessageRequest) -> str | None:
+    """Validate send flags and return the normalized ``parse_mode``."""
+    parse_mode = normalize_parse_mode(request.parse_mode)
+    total_attachments = (
+        len(request.files) + len(request.file_urls) + len(request.base64_files)
+    )
+    if request.rich_markdown is not None:
+        if parse_mode is not None:
+            raise ValueError("parse_mode cannot be combined with rich_markdown")
+        if request.link_preview is False:
+            raise ValueError("link_preview=False cannot be combined with rich_markdown")
+        if (
+            request.voice_note
+            or request.video_note
+            or request.force_document
+            or request.spoiler
+            or request.invert_media
+        ):
+            raise ValueError(
+                "voice_note, video_note, force_document, spoiler, and invert_media "
+                "cannot be combined with rich_markdown"
+            )
+    if request.voice_note and request.video_note:
+        raise ValueError("voice_note and video_note are mutually exclusive")
+    if (request.voice_note or request.video_note) and request.force_document:
+        raise ValueError("force_document cannot be combined with voice_note or video_note")
+    if request.voice_note and request.spoiler:
+        raise ValueError("spoiler cannot be combined with voice_note")
+    if (
+        request.voice_note
+        or request.video_note
+        or request.force_document
+        or request.spoiler
+        or request.invert_media
+    ) and total_attachments == 0:
+        raise ValueError(
+            "voice_note, video_note, force_document, spoiler, and invert_media "
+            "require at least one attachment"
+        )
+    if (request.voice_note or request.video_note) and total_attachments != 1:
+        raise ValueError(
+            "voice_note and video_note require exactly one attachment"
+        )
+    return parse_mode
+
+
 @dataclass(frozen=True)
 class SendMessageRequest:
     """Input to :func:`send_message`.
@@ -544,6 +609,14 @@ class SendMessageRequest:
     media_grouping: str = DEFAULT_MEDIA_GROUP_MODE
     media_groups: tuple[MediaGroupChoice, ...] = field(default_factory=tuple)
     rich_files: tuple[RichFile, ...] = field(default_factory=tuple)
+    parse_mode: str | None = None
+    silent: bool = False
+    link_preview: bool = True
+    voice_note: bool = False
+    video_note: bool = False
+    force_document: bool = False
+    spoiler: bool = False
+    invert_media: bool = False
 
     @property
     def attachment_refs(self) -> tuple[str, ...]:
@@ -615,6 +688,14 @@ class SendMessageRequest:
                 {"id": rf.id, "path": rf.path, "kind": rf.kind}
                 for rf in self.rich_files
             ],
+            "parse_mode": normalize_parse_mode(self.parse_mode),
+            "silent": self.silent,
+            "link_preview": self.link_preview,
+            "voice_note": self.voice_note,
+            "video_note": self.video_note,
+            "force_document": self.force_document,
+            "spoiler": self.spoiler,
+            "invert_media": self.invert_media,
         }
 
 
@@ -737,6 +818,9 @@ async def send_message(
     send calls the backend exactly as before for backward compatibility.
     """
     has_text = bool(request.text and request.text.strip())
+    normalized_parse_mode = _validate_send_options(request)
+    if normalized_parse_mode != request.parse_mode:
+        request = replace(request, parse_mode=normalized_parse_mode)
     warnings: tuple[str, ...] = ()
     if request.rich_markdown is not None:
         # A rich message carries its whole body in the markdown source; a
@@ -882,6 +966,22 @@ async def send_message(
                 extra["rich_markdown"] = request.rich_markdown
             if request.rich_files:
                 extra["rich_files"] = request.rich_files
+            if request.parse_mode is not None:
+                extra["parse_mode"] = request.parse_mode
+            if request.silent:
+                extra["silent"] = True
+            if request.link_preview is False:
+                extra["link_preview"] = False
+            if request.voice_note:
+                extra["voice_note"] = True
+            if request.video_note:
+                extra["video_note"] = True
+            if request.force_document:
+                extra["force_document"] = True
+            if request.spoiler:
+                extra["spoiler"] = True
+            if request.invert_media:
+                extra["invert_media"] = True
             raw_id = await backend.send_message(
                 chat_id=request.telegram_chat_id,
                 text=request.text,

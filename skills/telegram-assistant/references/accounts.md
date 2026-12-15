@@ -19,6 +19,9 @@ See `docs/accounts.md` (in the project repo) for full config schema and HTTP/MCP
   - [`accounts` / `unassign-role`](#accounts--unassign-role)
   - [`profile` / `get`](#profile--get)
   - [`profile` / `set-username`](#profile--set-username)
+  - [`profile` / `update`](#profile--update)
+  - [`profile` / `set-photo`](#profile--set-photo)
+  - [`profile` / `delete-photo`](#profile--delete-photo)
   - [`dialogs` / `recent`](#dialogs--recent)
 - [Scenarios](#scenarios)
   - [`accounts list` / `profile get` / `dialogs recent`](#accounts-list--profile-get--dialogs-recent)
@@ -168,6 +171,27 @@ See `docs/accounts.md` (in the project repo) for full config schema and HTTP/MCP
   change. An already-matching username writes nothing.
 - Confirmation: required after dry-run (`write`, bucket 2).
 - Typical errors: username taken, invalid username format, session unauthorized.
+
+#### `profile` / `update`
+
+- Extract: one or more of `--first-name`, `--last-name`, `--about`, optional global `--account <id>`.
+- Required flags: at least one of `--first-name`, `--last-name`, or `--about`.
+- Automation: run `--dry-run` first to preview profile updates.
+- Confirmation: required after dry-run (`write`).
+
+#### `profile` / `set-photo`
+
+- Extract: `--file <path>`, optional `--video`, `--video-start-ts <seconds>`, optional global `--account <id>`.
+- Required flags: `--file`.
+- Automation: run `--dry-run` first to validate file existence and preview upload.
+- Confirmation: required after dry-run (`write`).
+
+#### `profile` / `delete-photo`
+
+- Extract: optional `--all` (delete all profile photos instead of only the latest), optional global `--account <id>`.
+- Required flags: none.
+- Automation: run `--dry-run` first to inspect targeted photo IDs.
+- Confirmation: required after dry-run (`destructive`).
 
 #### `dialogs` / `recent`
 

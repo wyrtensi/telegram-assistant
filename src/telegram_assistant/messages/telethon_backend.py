@@ -14,6 +14,7 @@ imports. Two adapters live here:
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -524,6 +525,14 @@ class TelethonMessageBackend:
         reply_to_message_id: int | None = None,
         rich_markdown: str | None = None,
         rich_files: tuple[RichFile, ...] = (),
+        parse_mode: str | None = None,
+        silent: bool = False,
+        link_preview: bool = True,
+        voice_note: bool = False,
+        video_note: bool = False,
+        force_document: bool = False,
+        spoiler: bool = False,
+        invert_media: bool = False,
     ) -> int | list[int]:
         files = tuple(files)
         rich_files = tuple(rich_files)
@@ -545,12 +554,14 @@ class TelethonMessageBackend:
                 topic_id=topic_id,
                 schedule_at=schedule_at,
                 reply_to_message_id=reply_to_message_id,
+                silent=silent,
             )
         if rich_files:
             # The ids are only meaningful to the markdown that names them, so a
             # plain send with uploads attached is a caller bug, not something to
             # silently drop.
             raise ValueError("rich_files requires rich_markdown")
+        temp_paths: list[Path] = []
         try:
             if files:
                 kwargs: dict[str, Any] = {
@@ -562,9 +573,32 @@ class TelethonMessageBackend:
                     kwargs["reply_to"] = reply_to
                 if schedule_at is not None:
                     kwargs["schedule"] = schedule_at
+                if parse_mode is not None:
+                    kwargs["parse_mode"] = parse_mode
+                if silent:
+                    kwargs["silent"] = True
+                if invert_media:
+                    kwargs["invert_media"] = True
+                if force_document:
+                    kwargs["force_document"] = True
+                    prepared_files: Any = list(files)
+                elif voice_note:
+                    prepared_files = await self._prepare_voice_note(
+                        files[0], temp_paths=temp_paths
+                    )
+                    kwargs["voice_note"] = True
+                elif video_note:
+                    prepared_files = await self._prepare_video_note(
+                        files[0], spoiler=spoiler
+                    )
+                    kwargs["video_note"] = True
+                elif spoiler:
+                    prepared_files = await self._prepare_spoiler_files(files)
+                else:
+                    prepared_files = await self._prepare_plain_files(files)
                 sent = await self._client.send_file(
                     chat_id,
-                    await self._prepare_plain_files(files),
+                    prepared_files,
                     **kwargs,
                 )
             else:
@@ -573,10 +607,121 @@ class TelethonMessageBackend:
                     kwargs["reply_to"] = reply_to
                 if schedule_at is not None:
                     kwargs["schedule"] = schedule_at
+                if parse_mode is not None:
+                    kwargs["parse_mode"] = parse_mode
+                if silent:
+                    kwargs["silent"] = True
+                if link_preview is False:
+                    kwargs["link_preview"] = False
                 sent = await self._client.send_message(chat_id, text, **kwargs)
         except Exception as exc:
             raise translate_flood_wait(exc) from exc
+        finally:
+            for tmp in temp_paths:
+                tmp.unlink(missing_ok=True)
         return _message_ids(sent)
+
+    async def _prepare_voice_note(
+        self, path: str, *, temp_paths: list[Path]
+    ) -> Any:
+        from telethon.tl import types
+
+        if not (isinstance(path, str) and Path(path).is_file()):
+            return path
+        actual_path = path
+        if Path(path).suffix.lower() not in (".ogg", ".oga", ".opus"):
+            converted = await asyncio.to_thread(
+                media_probe.convert_audio_to_voice_ogg, path
+            )
+            if converted is not None:
+                temp_paths.append(converted)
+                actual_path = str(converted)
+        probe = await asyncio.to_thread(media_probe.probe_media, actual_path)
+        duration = (
+            max(1, int(round(probe.duration)))
+            if probe is not None and probe.duration is not None and probe.duration > 0
+            else 0
+        )
+        handle = await self._client.upload_file(actual_path)
+        mime_type = "audio/ogg" if Path(actual_path).suffix.lower() in (".ogg", ".oga", ".opus") else (
+            mimetypes.guess_type(actual_path)[0] or "audio/ogg"
+        )
+        return types.InputMediaUploadedDocument(
+            file=handle,
+            mime_type=mime_type,
+            attributes=[types.DocumentAttributeAudio(duration=duration, voice=True)],
+        )
+
+    async def _prepare_video_note(self, path: str, *, spoiler: bool) -> Any:
+        from telethon.tl import types
+
+        if not (isinstance(path, str) and Path(path).is_file()):
+            return path
+        if not spoiler:
+            return path
+        probe = await asyncio.to_thread(media_probe.probe_media, path)
+        duration = float(probe.duration) if probe is not None and probe.duration else 0.0
+        width = int(probe.width) if probe is not None and probe.width else 384
+        height = int(probe.height) if probe is not None and probe.height else 384
+        handle = await self._client.upload_file(path)
+        thumb = await self._upload_video_thumbnail(path=path, duration=duration)
+        return types.InputMediaUploadedDocument(
+            file=handle,
+            mime_type=mimetypes.guess_type(path)[0] or "video/mp4",
+            attributes=[
+                types.DocumentAttributeVideo(
+                    duration=duration,
+                    w=width,
+                    h=height,
+                    round_message=True,
+                    supports_streaming=True,
+                )
+            ],
+            thumb=thumb,
+            spoiler=True,
+        )
+
+    async def _prepare_spoiler_files(self, files: tuple[str, ...]) -> list[Any]:
+        from telethon import utils
+        from telethon.tl import types
+
+        prepared: list[Any] = []
+        for path in files:
+            if not (isinstance(path, str) and Path(path).is_file()):
+                prepared.append(path)
+                continue
+            handle = await self._client.upload_file(path)
+            if utils.is_image(path):
+                prepared.append(
+                    types.InputMediaUploadedPhoto(file=handle, spoiler=True)
+                )
+                continue
+            probe = await asyncio.to_thread(media_probe.probe_media, path)
+            kind = "video" if utils.is_video(path) else ("audio" if utils.is_audio(path) else "document")
+            if kind in ("video", "audio"):
+                attributes, mime_type = _document_attributes(
+                    path, kind, probe=probe, title=Path(path).stem if kind == "audio" else None
+                )
+            else:
+                attributes = [types.DocumentAttributeFilename(file_name=Path(path).name)]
+                mime_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+            thumb = None
+            if kind == "video":
+                thumb = await self._upload_video_thumbnail(
+                    path=path, duration=probe.duration or 0.0 if probe else 0.0
+                )
+            elif kind == "audio" and probe is not None and probe.has_cover_art:
+                thumb = await self._upload_audio_cover_art(path=path)
+            prepared.append(
+                types.InputMediaUploadedDocument(
+                    file=handle,
+                    mime_type=mime_type,
+                    attributes=attributes,
+                    thumb=thumb,
+                    spoiler=True,
+                )
+            )
+        return prepared
 
     async def _prepare_plain_files(self, files: tuple[str, ...]) -> list[Any]:
         """Replace each local audio file with a pre-built uploaded document.
@@ -786,6 +931,7 @@ class TelethonMessageBackend:
         schedule_at: datetime | None,
         reply_to_message_id: int | None,
         rich_files: tuple[RichFile, ...] = (),
+        silent: bool = False,
     ) -> int:
         from telegram_assistant.messages.service import (
             MessageSendUnconfirmed,
@@ -827,6 +973,8 @@ class TelethonMessageBackend:
             kwargs["reply_to"] = InputReplyToMessage(reply_to_msg_id=topic_id)
         if schedule_at is not None:
             kwargs["schedule_date"] = schedule_at
+        if silent:
+            kwargs["silent"] = True
 
         try:
             peer = await self._client.get_input_entity(chat_id)

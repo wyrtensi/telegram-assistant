@@ -221,6 +221,9 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `accounts` | `unassign-role` | `write` | Remove a routing role from an account (`--id`, `--role`, `--dry-run`). | `telegram-assistant accounts unassign-role ...` |
 | `profile` | `get` | `read` | Read the selected account's identity and username. | `telegram-assistant --account <id> profile get` |
 | `profile` | `set-username` | `write` | Check availability and set username (`--username`, `--dry-run`). | `telegram-assistant --account <id> profile set-username ...` |
+| `profile` | `update` | `write` | Update first name, last name, or bio (`--first-name`, `--last-name`, `--about`, `--dry-run`). | `telegram-assistant --account <id> profile update ...` |
+| `profile` | `set-photo` | `write` | Upload a profile photo or `--video` avatar (`--file`, `--video-start-ts`, `--dry-run`). | `telegram-assistant --account <id> profile set-photo ...` |
+| `profile` | `delete-photo` | `destructive` | Delete the current (or `--all`) profile photo(s) (`--dry-run`). | `telegram-assistant --account <id> profile delete-photo ...` |
 | `dialogs` | `recent` | `read` | Check recent chats and message previews in list order without marking read. | `telegram-assistant --account <id> dialogs recent ...` |
 | `groups` | `create` | `write` | Create a supergroup (`--title`/`--external-ref`), optional members/admins, folder, `--invite-only`. | `telegram-assistant groups create ...` |
 | `groups` | `set-layout` | `write` | Switch forum topics layout (`list` ↔ `tabs`). | `telegram-assistant groups set-layout ...` |
@@ -278,7 +281,7 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `chats` | `transfer-ownership` | `destructive` | Irreversibly transfer group/supergroup ownership to a human user (2FA `--password-env`, `--force`). | `telegram-assistant chats transfer-ownership ...` |
 | `chats` | `delete` | `destructive` | Permanently delete a supergroup/channel or basic group for all members (`--force`, DELETE-gated). | `telegram-assistant chats delete ...` |
 | `chats` | `migrate-to-supergroup` | `destructive` | Irreversibly upgrade a legacy `basic_group` to a supergroup (assigns new `-100<channel_id>`). | `telegram-assistant chats migrate-to-supergroup ...` |
-| `messages` | `send` | `write` / `destructive` (mass) | Send text, attachments, scheduled message, or `--rich-markdown <file.md>` article (`--no-spaced-paragraphs`, `--no-line-breaks`, `--media-group`, `--rich-file`, `--vault-dir`), or `--mass` fan-out. | `telegram-assistant messages send ...` |
+| `messages` | `send` | `write` / `destructive` (mass) | Send text (`--parse-mode`, `--silent`, `--no-link-preview`), attachments (`--voice`, `--video-note`, `--force-document`, `--spoiler`, `--invert-media`), scheduled, `--rich-markdown <file.md>` article, or `--mass` fan-out. | `telegram-assistant messages send ...` |
 | `messages` | `recent` | `read` | Return recent messages from a chat (default limit 5; renders rich articles back to markdown). | `telegram-assistant messages recent ...` |
 | `messages` | `react` | `write` | Set (`--emoji`) or clear (`--clear`) an emoji reaction (`--message-id`). | `telegram-assistant messages react ...` |
 | `messages` | `forward` | `write` | Forward messages (`--message-id`, repeatable) from source (READ) to target (WRITE). | `telegram-assistant messages forward ...` |
@@ -288,6 +291,17 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `messages` | `unpin` | `write` | Unpin one (`--message-id`) or `--all` pinned messages (paced per chat). | `telegram-assistant messages unpin ...` |
 | `messages` | `download` | `write` | Download message media to `--out` file or `--dir` (READ-gated, never overwrites, mode `0600`). | `telegram-assistant messages download ...` |
 | `messages` | `search` | `read` | Server-side text search newest-first (`--query`, `--from`, `--limit`, `--minutes` or `--from-date`/`--to-date`, `--topic-id`). | `telegram-assistant messages search ...` |
+| `messages` | `transcribe` | `read` | Transcribe a voice message or video note to text (`--message-id`, READ-gated). | `telegram-assistant messages transcribe ...` |
+| `messages` | `scheduled-list` | `read` | List queued scheduled messages in a chat or topic (READ-gated). | `telegram-assistant messages scheduled-list ...` |
+| `messages` | `scheduled-delete` | `destructive` | Cancel/delete queued scheduled messages (`--message-id`, DELETE-gated, `--dry-run`). | `telegram-assistant messages scheduled-delete ...` |
+| `messages` | `mark-read` | `write` | Mark chat or forum topic messages as read (`--max-id`, `--clear-mentions`, `--clear-reactions`, `--dry-run`). | `telegram-assistant messages mark-read ...` |
+| `messages` | `send-poll` | `write` | Send a regular or `--quiz` poll (`--question`, `--option`, `--multiple-choice`, `--correct-option`, `--dry-run`). | `telegram-assistant messages send-poll ...` |
+| `messages` | `send-location` | `write` | Send geo coordinates or venue pin (`--lat`, `--lon`, optional `--title` + `--address`, `--dry-run`). | `telegram-assistant messages send-location ...` |
+| `messages` | `send-contact` | `write` | Send a contact card message (`--phone`, `--first-name`, optional `--last-name`/`--vcard`, `--dry-run`). | `telegram-assistant messages send-contact ...` |
+| `messages` | `send-sticker` | `write` | Send a sticker from `--file` or `--sticker-set` (`--index`/`--emoji`, `--dry-run`). | `telegram-assistant messages send-sticker ...` |
+| `stories` | `list` | `read` | List active stories for the selected account or target `--chat-id`/`--entity`. | `telegram-assistant stories list ...` |
+| `stories` | `send` | `write` | Publish a photo/video story (`--file`, `--caption`, `--privacy`, `--pinned`, `--noforwards`, `--period`, `--dry-run`). | `telegram-assistant stories send ...` |
+| `stories` | `delete` | `destructive` | Delete published stories by `--story-id` (`--dry-run`). | `telegram-assistant stories delete ...` |
 | `notifications` | `mute` | `write` | Mute notifications forever or for `--duration` hours. | `telegram-assistant notifications mute ...` |
 | `notifications` | `unmute` | `write` | Restore normal notifications for a chat/contact. | `telegram-assistant notifications unmute ...` |
 | `folders` | `inspect` | `read` | List chats inside a Telegram folder. | `telegram-assistant folders inspect ...` |
@@ -322,6 +336,7 @@ critical side effects, and worked scenarios not repeated here.
 | `chats` | [references/chats.md](references/chats.md) |
 | `messages` / `send` (plain, mass, media, scheduled, rich article) | [references/messages-send.md](references/messages-send.md) |
 | `messages` — every other action | [references/messages.md](references/messages.md) |
+| `stories` | [references/stories.md](references/stories.md) |
 | `notifications` | [references/notifications.md](references/notifications.md) |
 | `folders` | [references/folders.md](references/folders.md) |
 | `watcher` | [references/watcher.md](references/watcher.md) |

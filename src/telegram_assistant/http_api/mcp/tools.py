@@ -943,6 +943,14 @@ async def _resolve_message_send(
             media_grouping=media_grouping_default(
                 getattr(request.app.state, "config", None)
             ),
+            parse_mode=body.parse_mode,
+            silent=body.silent,
+            link_preview=body.link_preview,
+            voice_note=body.voice_note,
+            video_note=body.video_note,
+            force_document=body.force_document,
+            spoiler=body.spoiler,
+            invert_media=body.invert_media,
         ),
         authorizer=authorizer,
         sent_registry=sent_message_registry(request),  # type: ignore[arg-type]
@@ -1485,6 +1493,14 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         rich_markdown: str | None = None,
         spaced_paragraphs: bool | None = None,
         line_breaks: bool | None = None,
+        parse_mode: str | None = None,
+        silent: bool = False,
+        link_preview: bool = True,
+        voice_note: bool = False,
+        video_note: bool = False,
+        force_document: bool = False,
+        spoiler: bool = False,
+        invert_media: bool = False,
     ) -> dict[str, Any]:
         """Send a message to a chat (targeted by ``entity`` or ``telegram_chat_id``).
 
@@ -1534,6 +1550,14 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 rich_markdown=rich_markdown,
                 spaced_paragraphs=spaced_paragraphs,
                 line_breaks=line_breaks,
+                parse_mode=parse_mode,
+                silent=silent,
+                link_preview=link_preview,
+                voice_note=voice_note,
+                video_note=video_note,
+                force_document=force_document,
+                spoiler=spoiler,
+                invert_media=invert_media,
             )
             return await _resolve_message_send(request, body)
         except Exception as exc:
@@ -5274,5 +5298,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             _raise_from_exception(exc)
 
     from telegram_assistant.http_api.mcp.account_admin import register_account_tools
+    from telegram_assistant.http_api.mcp.extra_tools import register_extra_telegram_tools
     register_account_tools(server, provider, account_tool)
+    register_extra_telegram_tools(server, provider, account_tool)
     register_watcher_mcp_tools(server, provider)

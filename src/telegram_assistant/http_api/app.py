@@ -47,10 +47,14 @@ from telegram_assistant.http_api.mcp import (
 )
 from telegram_assistant.http_api.members import build_router as build_members_router
 from telegram_assistant.http_api.messages import build_router as build_messages_router
+from telegram_assistant.http_api.messages_extras import (
+    build_router as build_messages_extras_router,
+)
 from telegram_assistant.http_api.notifications import (
     build_router as build_notifications_router,
 )
 from telegram_assistant.http_api.profile_dialogs import build_router as build_profile_dialogs_router
+from telegram_assistant.http_api.stories import build_router as build_stories_router
 from telegram_assistant.http_api.topics import build_router as build_topics_router
 from telegram_assistant.http_api.watcher import build_router as build_watcher_router
 from telegram_assistant.invites import InviteBackend
@@ -1146,8 +1150,10 @@ def create_app(
     app.include_router(build_contacts_router())
     app.include_router(build_bots_router())
     app.include_router(build_messages_router(), prefix="/telegram")
+    app.include_router(build_messages_extras_router(), prefix="/telegram")
     app.include_router(build_notifications_router(), prefix="/telegram")
     app.include_router(build_profile_dialogs_router(), prefix="/telegram")
+    app.include_router(build_stories_router(), prefix="/telegram")
     if not _account_child:
         from telegram_assistant.http_api.accounts import AccountDispatchMiddleware, AccountRuntime
         app.state.account_runtime = AccountRuntime(config, database_path=database_path, legacy_app=app)

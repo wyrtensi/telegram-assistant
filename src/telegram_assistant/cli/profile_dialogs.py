@@ -10,9 +10,12 @@ from typing import Annotated, Any
 import typer
 
 from telegram_assistant.account_operations import (
+    delete_profile_photo,
     get_profile,
     recent_dialogs,
+    set_profile_photo,
     set_username,
+    update_profile,
     validate_username,
 )
 from telegram_assistant.config import AppConfig
@@ -84,6 +87,68 @@ def profile_set_username(
 
     async def operation(client: Any, config: AppConfig) -> dict[str, Any]:
         return await set_username(client, username, dry_run=dry_run)
+
+    _execute(config_path, operation)
+
+
+@profile_app.command("update")
+def profile_update(
+    first_name: str | None = typer.Option(None, "--first-name", help="New first name."),
+    last_name: str | None = typer.Option(None, "--last-name", help="New last name (pass empty string to clear)."),
+    about: str | None = typer.Option(None, "--about", help="New bio/about text (pass empty string to clear)."),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    config_path: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+) -> None:
+    """Update the selected account's first name, last name, or bio."""
+
+    async def operation(client: Any, config: AppConfig) -> dict[str, Any]:
+        return await update_profile(
+            client,
+            first_name=first_name,
+            last_name=last_name,
+            about=about,
+            dry_run=dry_run,
+        )
+
+    _execute(config_path, operation)
+
+
+@profile_app.command("set-photo")
+def profile_set_photo(
+    file: str = typer.Option(..., "--file", help="Local photo or video file for the profile avatar."),
+    video: bool = typer.Option(False, "--video", help="Upload as a video avatar."),
+    video_start_ts: float | None = typer.Option(None, "--video-start-ts", help="Static preview timestamp in seconds (video only)."),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    config_path: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+) -> None:
+    """Upload a new profile photo or video avatar for the selected account."""
+
+    async def operation(client: Any, config: AppConfig) -> dict[str, Any]:
+        return await set_profile_photo(
+            client,
+            file,
+            video=video,
+            video_start_ts=video_start_ts,
+            dry_run=dry_run,
+        )
+
+    _execute(config_path, operation)
+
+
+@profile_app.command("delete-photo")
+def profile_delete_photo(
+    all_photos: bool = typer.Option(False, "--all", help="Delete all profile photos instead of only the latest."),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    config_path: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+) -> None:
+    """Delete the current (or all) profile photo(s) of the selected account."""
+
+    async def operation(client: Any, config: AppConfig) -> dict[str, Any]:
+        return await delete_profile_photo(
+            client,
+            all_photos=all_photos,
+            dry_run=dry_run,
+        )
 
     _execute(config_path, operation)
 

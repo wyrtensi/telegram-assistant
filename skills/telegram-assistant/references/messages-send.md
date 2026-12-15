@@ -23,7 +23,12 @@ apply to every command here.
   optional `--folder-name` / `--folder-id` for `--chat-name`, optional
   `--topic-id` / `--topic-name`), optional `--operation-id`,
   optional attachments (`--file` for a local file path, `--file-url`
-  for an http(s) URL — both repeatable), optional scheduling
+  for an http(s) URL — both repeatable), optional media/delivery flags
+  (`--parse-mode plain|md|markdown|html`, `--silent`,
+  `--link-preview/--no-link-preview`, `--voice` for a single audio voice note,
+  `--video-note` for a round video message, `--force-document` for raw
+  uncompressed files, `--spoiler` for photo/video media spoilers,
+  `--invert-media` for caption above media), optional scheduling
   (`--schedule-at` ISO-8601 datetime, or `--delay` relative duration
   like `10m`, `2h`, `1d`), optional `--reply-to <message_id>` to
   thread the send as a reply (targeted-only; in a forum it wins over the

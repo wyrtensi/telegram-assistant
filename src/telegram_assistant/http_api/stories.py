@@ -1,0 +1,165 @@
+"""HTTP endpoints for Telegram stories (list, send, delete)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from pydantic import BaseModel, ConfigDict, Field
+
+from telegram_assistant.access import AccessDenied
+from telegram_assistant.entities import AmbiguousEntityError, EntityNotFoundError
+from telegram_assistant.folders import TelethonFolderBackend
+from telegram_assistant.http_api.access import (
+    build_authorizer,
+    resolve_entity_chat_id,
+    translate_access_error,
+)
+from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.stories import (
+    TelethonStoriesBackend,
+    delete_stories,
+    list_stories,
+    send_story,
+)
+from telegram_assistant.worker.queue import FloodWaitError
+
+
+class StorySendBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    file: str = Field(min_length=1)
+    caption: str | None = None
+    privacy: str = "all"
+    pinned: bool = False
+    noforwards: bool = False
+    period: int | None = None
+    telegram_chat_id: int | None = None
+    entity: str | int | None = None
+
+
+class StoryDeleteBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    story_ids: list[int] = Field(min_length=1)
+    telegram_chat_id: int | None = None
+    entity: str | int | None = None
+
+
+async def _get_stories_backends(request: Request):
+    override = getattr(request.app.state, "stories_backend", None)
+    if override is not None:
+        return override, getattr(request.app.state, "folder_backend", None)
+    manager = getattr(request.app.state, "session_manager", None)
+    if manager is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telegram session manager is not available",
+        )
+    client = await manager.get_client()
+    if not await client.is_user_authorized():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telegram session is not authorized",
+        )
+    return TelethonStoriesBackend(client), TelethonFolderBackend(client)
+
+
+async def _resolve_peer(
+    request: Request,
+    *,
+    telegram_chat_id: int | None,
+    entity: str | int | None,
+) -> int | None:
+    if telegram_chat_id is not None and entity is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide at most one of telegram_chat_id or entity",
+        )
+    if entity is not None:
+        return await resolve_entity_chat_id(request, entity)
+    return telegram_chat_id
+
+
+async def run_stories_action(
+    request: Request, action: str, payload: dict[str, Any]
+) -> dict[str, Any]:
+    try:
+        backend, folder_backend = await _get_stories_backends(request)
+        peer_id = await _resolve_peer(
+            request,
+            telegram_chat_id=payload.get("telegram_chat_id"),
+            entity=payload.get("entity"),
+        )
+        authorizer = build_authorizer(request, folder_backend=folder_backend)
+
+        if action == "list":
+            res = await list_stories(
+                backend=backend, peer_id=peer_id, authorizer=authorizer
+            )
+            return res.to_dict()
+        if action == "send":
+            res = await send_story(
+                backend=backend,
+                file=payload["file"],
+                peer_id=peer_id,
+                caption=payload.get("caption"),
+                privacy=payload.get("privacy", "all"),
+                pinned=bool(payload.get("pinned", False)),
+                noforwards=bool(payload.get("noforwards", False)),
+                period=payload.get("period"),
+                authorizer=authorizer,
+            )
+            return res.to_dict()
+        if action == "delete":
+            res = await delete_stories(
+                backend=backend,
+                story_ids=payload["story_ids"],
+                peer_id=peer_id,
+                authorizer=authorizer,
+            )
+            return res.to_dict()
+        raise ValueError(f"Unknown stories action: {action}")
+    except HTTPException:
+        raise
+    except AccessDenied as exc:
+        raise translate_access_error(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except EntityNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except AmbiguousEntityError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except FloodWaitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"error": "flood_wait", "message": str(exc)},
+        ) from exc
+
+
+def build_router() -> APIRouter:
+    router = APIRouter(dependencies=[BearerAuth])
+
+    @router.get("/stories")
+    async def stories_list_endpoint(
+        request: Request,
+        telegram_chat_id: int | None = Query(None),
+        entity: str | None = Query(None),
+    ) -> dict[str, Any]:
+        return await run_stories_action(
+            request,
+            "list",
+            {"telegram_chat_id": telegram_chat_id, "entity": entity},
+        )
+
+    @router.post("/stories/send")
+    async def stories_send_endpoint(
+        body: StorySendBody, request: Request
+    ) -> dict[str, Any]:
+        return await run_stories_action(request, "send", body.model_dump())
+
+    @router.delete("/stories")
+    async def stories_delete_endpoint(
+        body: StoryDeleteBody, request: Request
+    ) -> dict[str, Any]:
+        return await run_stories_action(request, "delete", body.model_dump())
+
+    return router

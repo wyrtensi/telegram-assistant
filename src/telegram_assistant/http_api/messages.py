@@ -182,6 +182,14 @@ class MessageSendBody(BaseModel):
     # markdown parser. Same "``None`` means not set" rule as above, deferring to
     # ``telegram.defaults.rich_markdown_line_breaks`` (built-in: on).
     line_breaks: bool | None = None
+    parse_mode: str | None = None
+    silent: bool = False
+    link_preview: bool = True
+    voice_note: bool = False
+    video_note: bool = False
+    force_document: bool = False
+    spoiler: bool = False
+    invert_media: bool = False
 
     @model_validator(mode="after")
     def _shape(self) -> MessageSendBody:
@@ -968,6 +976,14 @@ def build_router() -> APIRouter:
             media_grouping=media_grouping_default(
                 getattr(request.app.state, "config", None)
             ),
+            parse_mode=body.parse_mode,
+            silent=body.silent,
+            link_preview=body.link_preview,
+            voice_note=body.voice_note,
+            video_note=body.video_note,
+            force_document=body.force_document,
+            spoiler=body.spoiler,
+            invert_media=body.invert_media,
         )
 
         try:
