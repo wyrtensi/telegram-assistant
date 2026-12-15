@@ -15,7 +15,11 @@ live one level deep in `references/<resource>.md` (see "Reference files").
 
 ## Project layout and CLI-only boundary
 
-- Entry point: `telegram-assistant` (global selector: `telegram-assistant --account <id> <resource> <action> ...`).
+- Entry point: `telegram-assistant` (optional global selectors before the
+  resource: `--account <id>` or `--role <role> [--request-id <id>]`, mutually
+  exclusive). On single-account setups (legacy config without `accounts:` or a
+  single configured account), omit `--account` — the default account is used
+  automatically and `accounts list` is unnecessary.
 - Runtime config: `data/config.yml` (or `--config` / `-c`). Never edit it by
   hand — the only config-writing commands are `access add` and
   `accounts add|enable|disable|remove|set-default|assign-role|unassign-role`
@@ -55,11 +59,16 @@ live one level deep in `references/<resource>.md` (see "Reference files").
   Telegram; if a `watcher run` daemon holds that account's `.session`, check
   `watcher status` offline first and warn the human before running online CLI
   commands on the same `--account`.
-- **Multi-account discipline:** global `--account <id>` selects the account per
-  request so independent accounts run concurrently. Keep the same `--account`
-  across dry-run, live run, and retries. If a multi-part request names an
-  account in one part and omits it in others, ask before assuming the default
-  account. Config edits require restarting HTTP/MCP/watcher services.
+- **Multi-account and role discipline:** on single-account setups, omit
+  `--account` (the default account is selected automatically; do not run
+  `accounts list` unnecessarily). When multiple accounts exist, pass global
+  `--account <id>` (or `--role <role>`, mutually exclusive with `--account`;
+  add a stable `--request-id <id>` on role mutations/retries) **before** the
+  resource so independent accounts run concurrently. Keep the same `--account`
+  (or `--role` + `--request-id`) across dry-run, live run, and retries. If a
+  multi-part request names an account in one part and omits it in others, ask
+  before assuming the default account. Config edits require restarting
+  HTTP/MCP/watcher services.
 
 ## Liveness check: `health`
 

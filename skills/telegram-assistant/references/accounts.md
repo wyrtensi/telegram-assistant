@@ -29,12 +29,22 @@ See `docs/accounts.md` (in the project repo) for full config schema and HTTP/MCP
 
 ## Multi-account, offline safety, and daemon conflict rules
 
-- **Selector placement:** global `--account <id>` always goes **before** the
-  resource name: `telegram-assistant --account <id> <resource> <action> ...`
-  (HTTP uses `X-Telegram-Account`; MCP uses `account_id`).
+- **Single-account default:** on legacy configs without `accounts:` or configs
+  with a single enabled account, omit `--account` — the CLI/HTTP/MCP runtime
+  uses that account automatically, and there is no need to run `accounts list`
+  first.
+- **Selector placement (`--account` vs `--role`):** global selectors always go
+  **before** the resource name:
+  - Specific account: `telegram-assistant --account <id> <resource> <action> ...`
+    (HTTP: `X-Telegram-Account`; MCP: `account_id`).
+  - Role pool: `telegram-assistant --role <role> [--request-id <id>] <resource> <action> ...`
+    (HTTP: `X-Telegram-Role`; MCP: `role`). `--role` and `--account` are
+    mutually exclusive; `--request-id` requires `--role` (outside `operations`
+    commands) and is unsupported on `accounts *` commands.
 - **Concurrency:** account selection is request-local, so **different**
-  accounts run concurrently without conflict. Keep the same `--account` for an
-  operation and its retries. Multi-account MCP mutations require explicit `account_id`.
+  accounts run concurrently without conflict. Keep the same `--account` (or
+  `--role` + `--request-id`) for an operation and its retries. Multi-account
+  MCP mutations require explicit `account_id` (or `role`).
 - **Single-session daemon conflict:** Telethon `.session` files do not safely
   share two simultaneous connections for the **same** account.
   - **Strictly offline (safe while `watcher run` / service runs):**
