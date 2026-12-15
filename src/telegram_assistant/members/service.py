@@ -65,7 +65,7 @@ from telegram_assistant.telegram_client.errors import (
     InviteOnlyViolationError,
     PeerFloodAccountError,
 )
-from telegram_assistant.worker.queue import BulkItemSpec, WorkerQueue
+from telegram_assistant.worker.queue import BulkItemSpec, FloodWaitError, WorkerQueue
 
 logger = logging.getLogger(__name__)
 
@@ -247,13 +247,13 @@ async def _call_restrict_member(
     invite_users: bool = False,
     pin_messages: bool = False,
     manage_topics: bool = False,
-    send_photos: bool = False,
-    send_videos: bool = False,
-    send_roundvideos: bool = False,
-    send_audios: bool = False,
-    send_voices: bool = False,
-    send_docs: bool = False,
-    send_plain: bool = False,
+    send_photos: bool | None = None,
+    send_videos: bool | None = None,
+    send_roundvideos: bool | None = None,
+    send_audios: bool | None = None,
+    send_voices: bool | None = None,
+    send_docs: bool | None = None,
+    send_plain: bool | None = None,
     edit_rank: bool = False,
     send_reactions: bool = False,
     manage_linked_peers: bool = False,
@@ -263,6 +263,15 @@ async def _call_restrict_member(
     accepts_varkw = any(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
+    eff_send_photos = bool(send_media) if send_photos is None else bool(send_photos)
+    eff_send_videos = bool(send_media) if send_videos is None else bool(send_videos)
+    eff_send_roundvideos = (
+        bool(send_media) if send_roundvideos is None else bool(send_roundvideos)
+    )
+    eff_send_audios = bool(send_media) if send_audios is None else bool(send_audios)
+    eff_send_voices = bool(send_media) if send_voices is None else bool(send_voices)
+    eff_send_docs = bool(send_media) if send_docs is None else bool(send_docs)
+    eff_send_plain = bool(send_messages) if send_plain is None else bool(send_plain)
     kwargs: dict[str, Any] = {
         "chat_id": chat_id,
         "user": user,
@@ -281,13 +290,13 @@ async def _call_restrict_member(
         "invite_users": invite_users,
         "pin_messages": pin_messages,
         "manage_topics": manage_topics,
-        "send_photos": send_photos,
-        "send_videos": send_videos,
-        "send_roundvideos": send_roundvideos,
-        "send_audios": send_audios,
-        "send_voices": send_voices,
-        "send_docs": send_docs,
-        "send_plain": send_plain,
+        "send_photos": eff_send_photos,
+        "send_videos": eff_send_videos,
+        "send_roundvideos": eff_send_roundvideos,
+        "send_audios": eff_send_audios,
+        "send_voices": eff_send_voices,
+        "send_docs": eff_send_docs,
+        "send_plain": eff_send_plain,
         "edit_rank": edit_rank,
         "send_reactions": send_reactions,
         "manage_linked_peers": manage_linked_peers,
@@ -922,7 +931,9 @@ async def bulk_add_members(
 
         promoted = False
         if role == "admin":
-            try:
+            promote_pacing_key = f"member_mod:{account_id or 'default'}"
+
+            async def _do_promote() -> None:
                 await _call_promote_admin(
                     backend,
                     chat_id=chat_id,
@@ -930,9 +941,19 @@ async def bulk_add_members(
                     add_admins=add_admins,
                     rank=rank,
                 )
+
+            try:
+                if pacer is not None:
+                    await pacer.run(promote_pacing_key, _do_promote)
+                else:
+                    await _do_promote()
                 promoted = True
             except AccountSafetyError as exc:
                 raise _SafetyAbortSignal(exc, spec.idempotency_key) from exc
+            except BudgetExceededError as exc:
+                raise _BudgetAbortSignal(exc, spec.idempotency_key) from exc
+            except FloodWaitError:
+                raise
             except Exception as exc:
                 # The user IS a member at this point; only admin promotion
                 # failed. Re-raise with context so the per-item failure record
@@ -1441,10 +1462,22 @@ async def bulk_remove_members(
             }
 
         if mode == "ban_unban":
-            try:
+            unban_pacing_key = f"member_mod:{account_id or 'default'}"
+
+            async def _do_unban() -> None:
                 await backend.unban_member(chat_id=chat_id, user=user_ref)
+
+            try:
+                if pacer is not None:
+                    await pacer.run(unban_pacing_key, _do_unban)
+                else:
+                    await _do_unban()
             except AccountSafetyError as exc:
                 raise _SafetyAbortSignal(exc, spec.idempotency_key) from exc
+            except BudgetExceededError as exc:
+                raise _BudgetAbortSignal(exc, spec.idempotency_key) from exc
+            except FloodWaitError:
+                raise
             except (MemberNotPresentError, BasicGroupUnsupportedError):
                 # Ban/kick succeeded — either Telegram reports the user is gone
                 # or this is a basic group where DeleteChatUserRequest already
@@ -1704,13 +1737,13 @@ class MemberModerationBackend(Protocol):
         invite_users: bool = False,
         pin_messages: bool = False,
         manage_topics: bool = False,
-        send_photos: bool = False,
-        send_videos: bool = False,
-        send_roundvideos: bool = False,
-        send_audios: bool = False,
-        send_voices: bool = False,
-        send_docs: bool = False,
-        send_plain: bool = False,
+        send_photos: bool | None = None,
+        send_videos: bool | None = None,
+        send_roundvideos: bool | None = None,
+        send_audios: bool | None = None,
+        send_voices: bool | None = None,
+        send_docs: bool | None = None,
+        send_plain: bool | None = None,
         edit_rank: bool = False,
         send_reactions: bool = False,
         manage_linked_peers: bool = False,
@@ -2000,13 +2033,13 @@ async def restrict_member(
     invite_users: bool = False,
     pin_messages: bool = False,
     manage_topics: bool = False,
-    send_photos: bool = False,
-    send_videos: bool = False,
-    send_roundvideos: bool = False,
-    send_audios: bool = False,
-    send_voices: bool = False,
-    send_docs: bool = False,
-    send_plain: bool = False,
+    send_photos: bool | None = None,
+    send_videos: bool | None = None,
+    send_roundvideos: bool | None = None,
+    send_audios: bool | None = None,
+    send_voices: bool | None = None,
+    send_docs: bool | None = None,
+    send_plain: bool | None = None,
     edit_rank: bool = False,
     send_reactions: bool = False,
     manage_linked_peers: bool = False,
@@ -2019,7 +2052,14 @@ async def restrict_member(
     alert_sink: Any | None = None,
     account_id: str | None = None,
 ) -> MemberModerationResult:
-    """Restrict/mute ``user`` in ``chat_id`` (read-only) without kicking them."""
+    """Restrict/mute ``user`` in ``chat_id`` (read-only) without kicking them.
+
+    Granular Layer 152+ flags default to ``None`` and inherit from their coarse
+    parent when unset: ``send_plain`` inherits ``send_messages``, and
+    ``send_photos`` / ``send_videos`` / ``send_roundvideos`` / ``send_audios`` /
+    ``send_voices`` / ``send_docs`` inherit ``send_media``. Passing an explicit
+    ``True`` or ``False`` overrides the inherited value.
+    """
     normalized = normalize_user_ref(user)
     if authorizer is not None:
         await authorizer.require(chat_id, AccessLevel.WRITE)
@@ -2030,6 +2070,15 @@ async def restrict_member(
         force=force,
         dry_run=dry_run,
     )
+    eff_send_photos = bool(send_media) if send_photos is None else bool(send_photos)
+    eff_send_videos = bool(send_media) if send_videos is None else bool(send_videos)
+    eff_send_roundvideos = (
+        bool(send_media) if send_roundvideos is None else bool(send_roundvideos)
+    )
+    eff_send_audios = bool(send_media) if send_audios is None else bool(send_audios)
+    eff_send_voices = bool(send_media) if send_voices is None else bool(send_voices)
+    eff_send_docs = bool(send_media) if send_docs is None else bool(send_docs)
+    eff_send_plain = bool(send_messages) if send_plain is None else bool(send_plain)
     details: dict[str, Any] = {
         "until_date": until_date.isoformat()
         if isinstance(until_date, datetime)
@@ -2046,13 +2095,13 @@ async def restrict_member(
         "invite_users": bool(invite_users),
         "pin_messages": bool(pin_messages),
         "manage_topics": bool(manage_topics),
-        "send_photos": bool(send_photos),
-        "send_videos": bool(send_videos),
-        "send_roundvideos": bool(send_roundvideos),
-        "send_audios": bool(send_audios),
-        "send_voices": bool(send_voices),
-        "send_docs": bool(send_docs),
-        "send_plain": bool(send_plain),
+        "send_photos": eff_send_photos,
+        "send_videos": eff_send_videos,
+        "send_roundvideos": eff_send_roundvideos,
+        "send_audios": eff_send_audios,
+        "send_voices": eff_send_voices,
+        "send_docs": eff_send_docs,
+        "send_plain": eff_send_plain,
         "edit_rank": bool(edit_rank),
         "send_reactions": bool(send_reactions),
         "manage_linked_peers": bool(manage_linked_peers),
@@ -2087,13 +2136,13 @@ async def restrict_member(
             invite_users=invite_users,
             pin_messages=pin_messages,
             manage_topics=manage_topics,
-            send_photos=send_photos,
-            send_videos=send_videos,
-            send_roundvideos=send_roundvideos,
-            send_audios=send_audios,
-            send_voices=send_voices,
-            send_docs=send_docs,
-            send_plain=send_plain,
+            send_photos=eff_send_photos,
+            send_videos=eff_send_videos,
+            send_roundvideos=eff_send_roundvideos,
+            send_audios=eff_send_audios,
+            send_voices=eff_send_voices,
+            send_docs=eff_send_docs,
+            send_plain=eff_send_plain,
             edit_rank=edit_rank,
             send_reactions=send_reactions,
             manage_linked_peers=manage_linked_peers,

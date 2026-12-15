@@ -276,7 +276,7 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `chats` | `delete-photo` | `write` | Remove a group/supergroup avatar photo. | `telegram-assistant chats delete-photo ...` |
 | `chats` | `future-creator` | `read` | Query which member Telegram would promote to owner if the creator leaves. | `telegram-assistant chats future-creator ...` |
 | `chats` | `transfer-ownership` | `destructive` | Irreversibly transfer group/supergroup ownership to a human user (2FA `--password-env`, `--force`). | `telegram-assistant chats transfer-ownership ...` |
-| `chats` | `delete` | `destructive` | Permanently delete a supergroup/channel or basic group for all members (`--force`). | `telegram-assistant chats delete ...` |
+| `chats` | `delete` | `destructive` | Permanently delete a supergroup/channel or basic group for all members (`--force`, DELETE-gated). | `telegram-assistant chats delete ...` |
 | `chats` | `migrate-to-supergroup` | `destructive` | Irreversibly upgrade a legacy `basic_group` to a supergroup (assigns new `-100<channel_id>`). | `telegram-assistant chats migrate-to-supergroup ...` |
 | `messages` | `send` | `write` / `destructive` (mass) | Send text, attachments, scheduled message, or `--rich-markdown <file.md>` article (`--no-spaced-paragraphs`, `--no-line-breaks`, `--media-group`, `--rich-file`, `--vault-dir`), or `--mass` fan-out. | `telegram-assistant messages send ...` |
 | `messages` | `recent` | `read` | Return recent messages from a chat (default limit 5; renders rich articles back to markdown). | `telegram-assistant messages recent ...` |

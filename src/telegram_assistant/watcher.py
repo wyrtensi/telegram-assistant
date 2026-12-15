@@ -909,12 +909,16 @@ class WatcherStore:
         unique_ids = sorted(set(deleted_ids))
         if not unique_ids:
             return 0
-        placeholders = ",".join("?" for _ in unique_ids)
-        db.execute(f"DELETE FROM watcher_events WHERE id IN ({placeholders})", unique_ids)
-        if self._has_fts_table(db):
-            db.execute(
-                f"DELETE FROM watcher_events_fts WHERE rowid IN ({placeholders})", unique_ids
-            )
+        has_fts = self._has_fts_table(db)
+        chunk_size = 500
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            db.execute(f"DELETE FROM watcher_events WHERE id IN ({placeholders})", chunk)
+            if has_fts:
+                db.execute(
+                    f"DELETE FROM watcher_events_fts WHERE rowid IN ({placeholders})", chunk
+                )
         return len(unique_ids)
 
     def prune(self) -> int:
@@ -1213,31 +1217,18 @@ class WatcherStore:
             if q is not None and q.strip():
                 term = q.strip()
                 if self._has_fts_table(db):
+                    match_term = term
                     try:
-                        fts_rows = db.execute(
-                            "SELECT rowid FROM watcher_events_fts WHERE watcher_events_fts MATCH ?",
-                            (term,),
-                        ).fetchall()
+                        db.execute(
+                            "SELECT rowid FROM watcher_events_fts WHERE watcher_events_fts MATCH ? LIMIT 1",
+                            (match_term,),
+                        ).fetchone()
                     except sqlite3.OperationalError:
-                        safe_term = '"' + term.replace('"', '""') + '"'
-                        fts_rows = db.execute(
-                            "SELECT rowid FROM watcher_events_fts WHERE watcher_events_fts MATCH ?",
-                            (safe_term,),
-                        ).fetchall()
-                    matched_ids = [int(r[0]) for r in fts_rows]
-                    if not matched_ids:
-                        return {
-                            "events": [],
-                            "next_cursor": effective_after,
-                            "oldest_cursor": db.execute(
-                                f"SELECT MIN(id) FROM watcher_events WHERE {' AND '.join(base_clauses)}",
-                                base_values,
-                            ).fetchone()[0],
-                            "cursor_gap": False,
-                        }
-                    ph = ",".join("?" for _ in matched_ids)
-                    clauses.append(f"id IN ({ph})")
-                    values.extend(matched_ids)
+                        match_term = '"' + term.replace('"', '""') + '"'
+                    clauses.append(
+                        "id IN (SELECT rowid FROM watcher_events_fts WHERE watcher_events_fts MATCH ?)"
+                    )
+                    values.append(match_term)
                 else:
                     clauses.append(
                         "(chat_id IS NULL OR chat_id NOT IN (?,?)) AND payload LIKE ?"
@@ -1427,24 +1418,34 @@ class WatcherWebhookDispatcher:
         if not claimed_rows:
             return 0
         processed = 0
-        for delivery in claimed_rows:
+        for idx, delivery in enumerate(claimed_rows):
             wh = self._webhooks_by_id.get(delivery["webhook_id"])
             if wh is None:
                 continue
             try:
                 await self._deliver_one(delivery, wh, now=current)
             except BaseException:
-                with self.store._connection() as db:
-                    db.execute("BEGIN IMMEDIATE")
-                    db.execute(
-                        """
-                        UPDATE watcher_webhook_deliveries
-                        SET status='retry', next_attempt_at=?, updated_at=?
-                        WHERE id=? AND status='in_flight'
-                        """,
-                        (current, _iso_now(), delivery["id"]),
-                    )
-                    db.execute("COMMIT")
+                remaining_ids = [int(row["id"]) for row in claimed_rows[idx:]]
+                if remaining_ids:
+                    reset_ts = _iso_now()
+                    with self.store._connection() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        try:
+                            for start in range(0, len(remaining_ids), 500):
+                                chunk = remaining_ids[start : start + 500]
+                                ph = ",".join("?" for _ in chunk)
+                                db.execute(
+                                    f"""
+                                    UPDATE watcher_webhook_deliveries
+                                    SET status='retry', next_attempt_at=?, updated_at=?
+                                    WHERE id IN ({ph}) AND status='in_flight'
+                                    """,
+                                    (current, reset_ts, *chunk),
+                                )
+                            db.execute("COMMIT")
+                        except BaseException:
+                            db.execute("ROLLBACK")
+                            raise
                 raise
             processed += 1
         return processed
@@ -2251,7 +2252,7 @@ class WatcherSupervisor:
         self._lease: FileLock | None = None
         self._worker_leases: dict[str, FileLock] = {}
         self._configured_managers: list[Any] = []
-        self._authorizers: dict[tuple[str, str], Authorizer] = {}
+        self._authorizers: dict[tuple[str, str, int | None, bool], Authorizer] = {}
         self._folder_caches: dict[str, FolderMembershipCache] = {}
         self._worker_clients: dict[str, Any] = {}
         self._worker_handlers: dict[str, list[tuple[Any, Any]]] = {}
@@ -2262,6 +2263,7 @@ class WatcherSupervisor:
         self._next_probe_delay: dict[str, float] = {}
         self._health_states: dict[str, str] = {}
         self._enrichment_cooldowns: dict[tuple[str, str, int], float] = {}
+        self._last_enrichments: dict[tuple[str, str, int], dict[str, Any]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._alert_emitter = alert_emitter or _build_alert_emitter(config)
         self._webhook_http_client = webhook_http_client
@@ -2280,9 +2282,15 @@ class WatcherSupervisor:
         self, account_id: str, effective: Any, client: Any
     ) -> Authorizer:
         fp = access_fingerprint(effective.telegram.access)
-        key = (account_id, fp)
+        client_id = id(client) if client is not None else None
+        is_online = client is not None
+        key = (account_id, fp, client_id, is_online)
         auth = self._authorizers.get(key)
         if auth is None:
+            for old_key in [
+                k for k in self._authorizers if k[0] == account_id and k[1] == fp
+            ]:
+                self._authorizers.pop(old_key, None)
             auth = Authorizer(
                 effective.telegram.access,
                 resolver=_HybridEntityResolver(TelethonEntityResolver(client)),
@@ -2293,8 +2301,8 @@ class WatcherSupervisor:
         return auth
 
     def _reset_authorizer_memberships(self, account_id: str) -> None:
-        for (acc, _fp), auth in self._authorizers.items():
-            if acc == account_id:
+        for key, auth in list(self._authorizers.items()):
+            if key[0] == account_id:
                 auth._memberships = None
         # Also invalidate any read-path cached authorizers on runtime
         cached_map = getattr(self.runtime, "_watcher_read_authorizers", None)
@@ -2670,16 +2678,36 @@ class WatcherSupervisor:
 
                 async def _enrich_jr(cid: int = chat_id, p: Any = peer) -> None:
                     try:
+                        from telethon.tl import types as tl_types
                         from telethon.tl.functions.messages import GetChatInviteImportersRequest
 
-                        await client(
+                        result = await client(
                             GetChatInviteImportersRequest(
                                 peer=p,
                                 requested=True,
-                                offset_date=None,
-                                offset_user=None,
+                                offset_date=0,
+                                offset_user=tl_types.InputUserEmpty(),
                                 limit=10,
                             )
+                        )
+                        importers = list(getattr(result, "importers", None) or ())
+                        count = int(getattr(result, "count", len(importers)) or len(importers))
+                        user_ids = [
+                            int(uid)
+                            for imp in importers
+                            if (uid := getattr(imp, "user_id", None)) is not None
+                        ]
+                        self._last_enrichments[(account_id, "join_request", cid)] = {
+                            "count": count,
+                            "importers_count": len(importers),
+                            "importer_user_ids": user_ids,
+                        }
+                        logger.debug(
+                            "watcher_enrich_join_request_completed",
+                            account_id=account_id,
+                            chat_id=cid,
+                            count=count,
+                            importers_count=len(importers),
                         )
                     except Exception as exc:
                         logger.debug(
@@ -2705,7 +2733,7 @@ class WatcherSupervisor:
                         from telethon.tl.functions.channels import GetAdminLogRequest
                         from telethon.tl.types import ChannelAdminLogEventsFilter
 
-                        await client(
+                        result = await client(
                             GetAdminLogRequest(
                                 channel=cid,
                                 q="",
@@ -2714,6 +2742,22 @@ class WatcherSupervisor:
                                 limit=5,
                                 events_filter=ChannelAdminLogEventsFilter(join=True),
                             )
+                        )
+                        events = list(getattr(result, "events", None) or ())
+                        event_ids = [
+                            int(eid)
+                            for ev in events
+                            if (eid := getattr(ev, "id", None)) is not None
+                        ]
+                        self._last_enrichments[(account_id, "invite_link", cid)] = {
+                            "events_count": len(events),
+                            "event_ids": event_ids,
+                        }
+                        logger.debug(
+                            "watcher_enrich_invite_link_completed",
+                            account_id=account_id,
+                            chat_id=cid,
+                            events_count=len(events),
                         )
                     except Exception as exc:
                         logger.debug(
@@ -3117,14 +3161,18 @@ class WatcherSupervisor:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    _, effective = self.runtime.registry.resolve(account_id)
-                    handled = await self._handle_safety_incident(
-                        account_id,
-                        effective,
-                        exc,
-                        status_key=status_key,
-                        mode="multi_active",
-                    )
+                    handled = False
+                    try:
+                        _, effective = self.runtime.registry.resolve(account_id)
+                        handled = await self._handle_safety_incident(
+                            account_id,
+                            effective,
+                            exc,
+                            status_key=status_key,
+                            mode="multi_active",
+                        )
+                    except Exception:
+                        handled = False
                     self._detach_worker(account_id)
                     if handled:
                         # Fatal/quarantined safety state: stop this worker cleanly (no retry hammer).
@@ -3255,7 +3303,7 @@ async def ensure_account_read_authorizer(
     local_only: bool = False,
     local_authorizers: dict[str, Authorizer] | None = None,
     verified_accounts: set[str] | None = None,
-    cached_authorizers: dict[tuple[str, str, type], Authorizer] | None = None,
+    cached_authorizers: dict[tuple[Any, ...], Authorizer] | None = None,
 ) -> Authorizer | None:
     effective = _resolve_profile(config, runtime, account_id)
     access = effective.telegram.access
@@ -3265,7 +3313,6 @@ async def ensure_account_read_authorizer(
         return local_authorizers[account_id]
 
     fp = access_fingerprint(access)
-    auth_key = (account_id, fp, Authorizer)
     folder_cache = FolderMembershipCache(store.path, account_id=account_id)
     authorizer: Authorizer | None = None
 
@@ -3309,6 +3356,9 @@ async def ensure_account_read_authorizer(
                     )
             if verified_accounts is not None:
                 verified_accounts.add(account_id)
+            client_id = id(client) if client is not None else None
+            is_online = client is not None
+            auth_key = (account_id, fp, Authorizer, client_id, is_online)
             if cached_authorizers is not None and auth_key in cached_authorizers:
                 authorizer = cached_authorizers[auth_key]
             elif client is not None:
@@ -3330,7 +3380,13 @@ async def ensure_account_read_authorizer(
                     folder_backend=_CachedOnlyFolderBackend(account_id),
                     cache=folder_cache,
                 )
-            if cached_authorizers is not None:
+            if cached_authorizers is not None and auth_key not in cached_authorizers:
+                for old_key in [
+                    k
+                    for k in cached_authorizers
+                    if len(k) >= 2 and k[0] == account_id and k[1] == fp
+                ]:
+                    cached_authorizers.pop(old_key, None)
                 cached_authorizers[auth_key] = authorizer
 
     if local_authorizers is not None and authorizer is not None:
@@ -3346,13 +3402,16 @@ async def read_authorized_events(
     local_only: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    from telegram_assistant.telegram_client.accounts import has_account_registry
+    from telegram_assistant.telegram_client.accounts import (
+        AccountSelectionError,
+        has_account_registry,
+    )
 
     if runtime is not None:
         runtime._check_available()
 
     # Reuse per-account cached Authorizers on the runtime when available (0 GetDialogFilters spam).
-    cached_authorizers: dict[tuple[str, str, type], Authorizer] | None = None
+    cached_authorizers: dict[tuple[Any, ...], Authorizer] | None = None
     if runtime is not None and not local_only:
         cached_authorizers = getattr(runtime, "_watcher_read_authorizers", None)
         if cached_authorizers is None:
@@ -3387,7 +3446,7 @@ async def read_authorized_events(
                 verified_accounts=verified_accounts,
                 cached_authorizers=cached_authorizers,
             )
-        except WatcherAccessUnavailable:
+        except (WatcherAccessUnavailable, AccountSelectionError):
             raise
         except Exception as exc:
             raise WatcherAccessUnavailable(
@@ -3434,7 +3493,7 @@ async def read_authorized_events(
                         is_allowed = await asyncio.wait_for(
                             authorizer.allows(chat_id, AccessLevel.READ), timeout=10
                         )
-                    except WatcherAccessUnavailable:
+                    except (WatcherAccessUnavailable, AccountSelectionError):
                         raise
                     except Exception as exc:
                         raise WatcherAccessUnavailable(

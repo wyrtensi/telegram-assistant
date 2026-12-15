@@ -48,21 +48,27 @@ apply to every command here.
   - Always pass explicit `--no-*` for any right you do NOT want to grant;
     `promote` writes the full `ChatAdminRights` mask (it does not patch prior
     admin rights).
-- **`members restrict` defaults (CRITICAL — original 8 flags default to `True`, 14 modern flags default to `False`):**
+- **`members restrict` defaults (CRITICAL — original 8 flags default to `True`, 7 granular Layer 152+ flags inherit from `--restrict-messages`/`--restrict-media`, 7 other flags default to `False`):**
   - Default `True` (full mute): `--restrict-messages`/`--allow-messages`,
     `--restrict-media`/`--allow-media`, `--restrict-stickers`/`--allow-stickers`,
     `--restrict-gifs`/`--allow-gifs`, `--restrict-games`/`--allow-games`,
     `--restrict-inline`/`--allow-inline`, `--restrict-links`/`--allow-links`,
     `--restrict-polls`/`--allow-polls`. Note the shorter names compared to
     `chats default-rights` (`--allow-messages`, not `--allow-send-messages`).
+  - Default `None` (inherited when unset; explicit `--restrict-*`/`--allow-*` overrides):
+    - `--restrict-plain`/`--allow-plain` inherits `--restrict-messages`/`--allow-messages`
+    - `--restrict-photos`/`--allow-photos`, `--restrict-videos`/`--allow-videos`,
+      `--restrict-roundvideos`/`--allow-roundvideos`, `--restrict-audios`/`--allow-audios`,
+      `--restrict-voices`/`--allow-voices`, `--restrict-docs`/`--allow-docs` inherit
+      `--restrict-media`/`--allow-media`
   - Default `False` (pass `--restrict-*` to block): `--restrict-change-info`,
     `--restrict-invite-users`, `--restrict-pin-messages`,
-    `--restrict-manage-topics`, `--restrict-photos`, `--restrict-videos`,
-    `--restrict-roundvideos`, `--restrict-audios`, `--restrict-voices`,
-    `--restrict-docs`, `--restrict-plain`, `--restrict-edit-rank`,
+    `--restrict-manage-topics`, `--restrict-edit-rank`,
     `--restrict-reactions`, `--restrict-manage-linked-peers`.
   - To restrict only a subset (e.g. stickers only), explicitly pass `--allow-*`
-    for every default-`True` capability that should remain allowed.
+    for every default-`True` capability that should remain allowed (passing
+    `--allow-messages` and `--allow-media` also allows plain text and granular
+    media types unless explicitly restricted).
 
 ## Extraction and flag rules
 
@@ -167,8 +173,9 @@ apply to every command here.
   (**Unix timestamp integer seconds** OR **ISO-8601 datetime**, e.g.
   `2026-12-15T12:00:00Z` / `+00:00`; omit for permanent; no relative
   `--duration` flag — compute `now + delta` explicitly and note Telegram
-  treats `<30s` or `>366d` as permanent), granular toggles (all 8 default to
-  `--restrict-*` = `True`, pass `--allow-*` to leave permitted), optional
+  treats `<30s` or `>366d` as permanent), granular toggles (original 8 default to
+  `--restrict-*` = `True`, 7 granular Layer 152+ flags inherit from messages/media
+  unless overridden, 7 other flags default to `False`), optional
   `--force` (only after post-dry-run approval for a protected account).
 - Required flags: exactly one chat reference and `--user`.
 - From config: `--folder-name` default; protected accounts set.

@@ -78,6 +78,7 @@ _ROLE_READ_COMMANDS = {
     ("access", "check"),
     ("access", "list"),
     ("chats", "admin-log"),
+    ("chats", "future-creator"),
     ("chats", "inspect"),
     ("contacts", "list"),
     ("dialogs", "recent"),
@@ -173,6 +174,19 @@ def _run_cli_async(coro):
     if runner is not None:
         return runner.run(coro)
     return asyncio.run(coro)
+
+
+def _cli_rate_gate_optional(config: AppConfig):
+    """Open the per-account RateGateStore best-effort for CLI moderation/bot commands."""
+    try:
+        from telegram_assistant.persistence.rate_gate import RateGateStore
+
+        return RateGateStore(
+            default_database_path(config),
+            account_id=getattr(config, "account_id", "default"),
+        )
+    except Exception:
+        return None
 
 
 def _effective_config(config_path: Path | None) -> AppConfig:
@@ -4526,6 +4540,7 @@ def members_demote(
                 protected_users=protected,
                 force=force,
                 authorizer=authorizer,
+                rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
             return result.to_dict()
@@ -4573,13 +4588,13 @@ def members_restrict(
     invite_users: bool = typer.Option(False, "--restrict-invite-users/--allow-invite-users", help="Restrict inviting users."),
     pin_messages: bool = typer.Option(False, "--restrict-pin-messages/--allow-pin-messages", help="Restrict pinning messages."),
     manage_topics: bool = typer.Option(False, "--restrict-manage-topics/--allow-manage-topics", help="Restrict creating/managing topics."),
-    send_photos: bool = typer.Option(False, "--restrict-photos/--allow-photos", help="Restrict sending photos."),
-    send_videos: bool = typer.Option(False, "--restrict-videos/--allow-videos", help="Restrict sending videos."),
-    send_roundvideos: bool = typer.Option(False, "--restrict-roundvideos/--allow-roundvideos", help="Restrict sending video notes."),
-    send_audios: bool = typer.Option(False, "--restrict-audios/--allow-audios", help="Restrict sending audio."),
-    send_voices: bool = typer.Option(False, "--restrict-voices/--allow-voices", help="Restrict sending voice messages."),
-    send_docs: bool = typer.Option(False, "--restrict-docs/--allow-docs", help="Restrict sending documents."),
-    send_plain: bool = typer.Option(False, "--restrict-plain/--allow-plain", help="Restrict sending plain text."),
+    send_photos: bool | None = typer.Option(None, "--restrict-photos/--allow-photos", help="Restrict sending photos (defaults to --restrict-media/--allow-media)."),
+    send_videos: bool | None = typer.Option(None, "--restrict-videos/--allow-videos", help="Restrict sending videos (defaults to --restrict-media/--allow-media)."),
+    send_roundvideos: bool | None = typer.Option(None, "--restrict-roundvideos/--allow-roundvideos", help="Restrict sending video notes (defaults to --restrict-media/--allow-media)."),
+    send_audios: bool | None = typer.Option(None, "--restrict-audios/--allow-audios", help="Restrict sending audio (defaults to --restrict-media/--allow-media)."),
+    send_voices: bool | None = typer.Option(None, "--restrict-voices/--allow-voices", help="Restrict sending voice messages (defaults to --restrict-media/--allow-media)."),
+    send_docs: bool | None = typer.Option(None, "--restrict-docs/--allow-docs", help="Restrict sending documents (defaults to --restrict-media/--allow-media)."),
+    send_plain: bool | None = typer.Option(None, "--restrict-plain/--allow-plain", help="Restrict sending plain text (defaults to --restrict-messages/--allow-messages)."),
     edit_rank: bool = typer.Option(False, "--restrict-edit-rank/--allow-edit-rank", help="Restrict editing own rank/tag."),
     send_reactions: bool = typer.Option(False, "--restrict-reactions/--allow-reactions", help="Restrict sending reactions."),
     manage_linked_peers: bool = typer.Option(False, "--restrict-manage-linked-peers/--allow-manage-linked-peers", help="Restrict managing linked peers."),
@@ -4669,6 +4684,7 @@ def members_restrict(
                 protected_users=protected,
                 force=force,
                 authorizer=authorizer,
+                rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
             return result.to_dict()
@@ -4742,6 +4758,7 @@ def members_unban(
                 user=user,
                 dry_run=dry_run,
                 authorizer=authorizer,
+                rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
             return result.to_dict()
@@ -4855,6 +4872,7 @@ def members_promote(
                 rank=rank,
                 dry_run=dry_run,
                 authorizer=authorizer,
+                rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
             return result.to_dict()
@@ -4937,6 +4955,7 @@ def members_set_rank(
                 protected_users=protected,
                 force=force,
                 authorizer=authorizer,
+                rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
             return result.to_dict()
@@ -6224,7 +6243,7 @@ def chats_delete(
         None, "--config", "-c", help="Path to config.yml.", exists=False
     ),
 ) -> None:
-    """Permanently delete a supergroup/channel or basic group for all members (requires --force, WRITE-gated)."""
+    """Permanently delete a supergroup/channel or basic group for all members (requires --force, DELETE-gated)."""
     from telegram_assistant.chats import delete_chat
     from telegram_assistant.folders import FolderError, resolve_chat_in_folder
 
@@ -11343,6 +11362,7 @@ def bots_add(
                 config=config.telegram,
                 plugins=build_registry(config),
                 invite_only=invite_only,
+                rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
             return result if isinstance(result, dict) else result.to_dict()
@@ -11442,6 +11462,7 @@ def bots_bind(
                 topic_backend=topic_backend,
                 config=config,
                 plugins=build_registry(config),
+                rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
             return result if isinstance(result, dict) else result.to_dict()

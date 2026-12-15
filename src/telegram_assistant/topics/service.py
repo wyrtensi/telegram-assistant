@@ -22,6 +22,7 @@ First-message logic, in order:
 from __future__ import annotations
 
 import inspect
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from typing import Any, Protocol
 
 from telegram_assistant.access.service import AccessLevel, Authorizer
 from telegram_assistant.entities.service import EntityResolver
+from telegram_assistant.observability.alerts import AlertEvent, AlertType
 from telegram_assistant.observability.logging import get_logger
 from telegram_assistant.persistence import idempotency
 from telegram_assistant.persistence.models import (
@@ -38,6 +40,12 @@ from telegram_assistant.persistence.models import (
 )
 from telegram_assistant.persistence.store import OperationStore
 from telegram_assistant.plugins import PluginRegistry
+from telegram_assistant.telegram_client.errors import (
+    AccountBannedError,
+    AccountFrozenError,
+    AccountSafetyError,
+    PeerFloodAccountError,
+)
 from telegram_assistant.worker.queue import (
     BulkItemSpec,
     FloodWaitError,
@@ -45,6 +53,97 @@ from telegram_assistant.worker.queue import (
 )
 
 logger = get_logger(__name__)
+
+
+class _SafetyAbortSignal(BaseException):
+    """Internal control-flow signal to abort ``WorkerQueue.run_bulk`` immediately.
+
+    Inherits from ``BaseException`` (not ``Exception``) so ``WorkerQueue``
+    cannot treat an account-level safety incident (``PEER_FLOOD``, frozen,
+    banned) as a per-item failure and keep hammering Telegram.
+    """
+
+    def __init__(self, error: AccountSafetyError, item_key: str) -> None:
+        super().__init__(str(error))
+        self.error = error
+        self.item_key = item_key
+
+
+def _alert_type_for_safety_error(exc: AccountSafetyError) -> AlertType:
+    if isinstance(exc, PeerFloodAccountError):
+        return AlertType.ACCOUNT_PEER_FLOOD
+    if isinstance(exc, AccountFrozenError):
+        return AlertType.ACCOUNT_FROZEN
+    if isinstance(exc, AccountBannedError):
+        return AlertType.ACCOUNT_BANNED
+    return AlertType.ACCOUNT_FROZEN
+
+
+def _mark_aborted_item_needs_review(
+    store: OperationStore,
+    operation_id: str,
+    item_key: str,
+    reason: str,
+) -> None:
+    """Transition the aborted pending item (if present) to ``needs_review``."""
+    for item in store.list_items(operation_id):
+        if item.idempotency_key == item_key and item.status is OperationStatus.PENDING:
+            store.mark_item_needs_review(item.id, reason)
+            break
+
+
+async def _record_safety_incident(
+    exc: AccountSafetyError,
+    *,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+    chat_id: int | None = None,
+    operation_id: str | None = None,
+    operation: str = "topics",
+) -> None:
+    """Record account quarantine in ``rate_gate`` and emit alert to ``alert_sink``."""
+    acct = exc.account_id or account_id or "default"
+    if rate_gate is not None:
+        record_fn = getattr(rate_gate, "record_quarantine", None)
+        if record_fn is not None:
+            until_ts = (
+                time.time() + float(exc.quarantine_seconds)
+                if exc.quarantine_seconds is not None
+                else None
+            )
+            try:
+                record_fn(acct, exc.code, until_ts)
+            except Exception:
+                logger.warning(
+                    "failed to record quarantine",
+                    account_id=acct,
+                    reason=exc.code,
+                )
+    if alert_sink is not None:
+        emit_fn = getattr(alert_sink, "emit", None)
+        if emit_fn is not None:
+            event = AlertEvent(
+                type=_alert_type_for_safety_error(exc),
+                message=f"Account safety incident ({exc.code}) on account={acct}: {exc}",
+                severity="error",
+                context={
+                    "account_id": acct,
+                    "code": exc.code,
+                    "quarantine_seconds": exc.quarantine_seconds,
+                    "chat_id": chat_id,
+                    "operation_id": operation_id,
+                    "operation": operation,
+                },
+            )
+            try:
+                await emit_fn(event)
+            except Exception:
+                logger.warning(
+                    "failed to emit safety alert",
+                    account_id=acct,
+                    code=exc.code,
+                )
 
 
 class TopicError(RuntimeError):
@@ -331,10 +430,11 @@ async def _execute_create(
             text=text,
             topic_id=topic_id,
         )
-    except FloodWaitError:
+    except (FloodWaitError, AccountSafetyError):
         # When this function runs under the queue's bulk handler, FLOOD_WAIT
         # must propagate so the queue can pause-and-retry the whole item
-        # instead of silently producing a topic without its first message.
+        # instead of silently producing a topic without its first message;
+        # AccountSafetyError must propagate so callers abort and quarantine.
         raise
     except Exception:
         # First-message failure is non-fatal — the topic itself was created.
@@ -380,6 +480,9 @@ async def create_topic(
     request: TopicCreateRequest,
     plugins: PluginRegistry | None = None,
     authorizer: Authorizer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> tuple[TopicCreateResult, OperationRecord]:
     """Create a forum topic, or replay the saved result for the same key.
 
@@ -430,6 +533,21 @@ async def create_topic(
         result = await _execute_create(
             backend=backend, request=request, plugins=plugins
         )
+    except AccountSafetyError as exc:
+        store.mark_needs_review(
+            operation_id,
+            f"account safety error ({exc.code}) during topic create: {exc}",
+        )
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=request.telegram_chat_id,
+            operation_id=operation_id,
+            operation="create_topic",
+        )
+        raise
     except FloodWaitError as exc:
         # FLOOD_WAIT is transient — don't burn the idempotency key on `failed`
         # (terminal) because the next caller would be stuck. Marking
@@ -656,6 +774,9 @@ async def bulk_create_topics(
     request: BulkTopicCreateRequest,
     plugins: PluginRegistry | None = None,
     authorizer: Authorizer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> tuple[BulkTopicCreateResult, OperationRecord]:
     """Create many forum topics under one parent operation.
 
@@ -757,17 +878,40 @@ async def bulk_create_topics(
         # `except Exception` would mark the per-topic operation `failed`
         # instead. Calling the executor directly keeps the queue in charge
         # of FLOOD_WAIT handling.
-        result = await _execute_create(
-            backend=backend, request=item_request, plugins=plugins
-        )
+        try:
+            result = await _execute_create(
+                backend=backend, request=item_request, plugins=plugins
+            )
+        except AccountSafetyError as exc:
+            raise _SafetyAbortSignal(exc, spec.idempotency_key) from exc
         return result.to_dict()
 
-    item_records = await queue.run_bulk(
-        parent_op.id,
-        specs,
-        _handler,
-        stop_on_failure=not request.continue_on_error,
-    )
+    try:
+        item_records = await queue.run_bulk(
+            parent_op.id,
+            specs,
+            _handler,
+            stop_on_failure=not request.continue_on_error,
+        )
+    except _SafetyAbortSignal as sig:
+        safety_exc = sig.error
+        _mark_aborted_item_needs_review(
+            store, parent_op.id, sig.item_key, str(safety_exc)
+        )
+        store.mark_needs_review(
+            parent_op.id,
+            f"bulk_topic_create aborted due to {safety_exc.code}: {safety_exc}",
+        )
+        await _record_safety_incident(
+            safety_exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=request.telegram_chat_id,
+            operation_id=parent_op.id,
+            operation="bulk_create_topics",
+        )
+        raise safety_exc from None
 
     # Build the aggregated response. run_bulk may have returned fewer records
     # than specs when stop_on_failure short-circuited the loop; for items it
@@ -984,6 +1128,12 @@ async def close_topic(
             chat_id=request.telegram_chat_id,
             topic_id=request.telegram_topic_id,
         )
+    except AccountSafetyError as exc:
+        store.mark_needs_review(
+            operation_id,
+            f"account safety error ({exc.code}) during topic close: {exc}",
+        )
+        raise
     except FloodWaitError as exc:
         # Same reasoning as create_topic: FLOOD_WAIT must not lock the
         # idempotency key into a terminal failure. Promote to needs_review so
@@ -1045,6 +1195,12 @@ async def open_topic(
             chat_id=request.telegram_chat_id,
             topic_id=request.telegram_topic_id,
         )
+    except AccountSafetyError as exc:
+        store.mark_needs_review(
+            operation_id,
+            f"account safety error ({exc.code}) during topic open: {exc}",
+        )
+        raise
     except FloodWaitError as exc:
         # Same reasoning as create_topic: FLOOD_WAIT must not lock the
         # idempotency key into a terminal failure. Promote to needs_review so
@@ -1186,6 +1342,12 @@ async def rename_topic(
             topic_id=request.telegram_topic_id,
             title=request.new_title.strip(),
         )
+    except AccountSafetyError as exc:
+        store.mark_needs_review(
+            operation_id,
+            f"account safety error ({exc.code}) during topic rename: {exc}",
+        )
+        raise
     except FloodWaitError as exc:
         # FLOOD_WAIT must not lock the idempotency key into a terminal failure —
         # promote to needs_review so an operator can `operations retry`.

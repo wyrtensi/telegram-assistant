@@ -40,6 +40,17 @@ def _auth(permissions: list[str]) -> Authorizer:
     )
 
 
+class _FakeResolver:
+    def __init__(self, mapping: dict[str, int]) -> None:
+        self._mapping = mapping
+
+    async def resolve(self, ref: str | int) -> ResolvedEntity:
+        key = str(ref)
+        if key not in self._mapping:
+            raise ValueError(f"unknown entity {ref}")
+        return ResolvedEntity(chat_id=self._mapping[key], title=key, kind="supergroup")
+
+
 # ---------------------------------------------------------------------------
 # 1. members list: admin_rights, banned_rights, rank
 # ---------------------------------------------------------------------------
@@ -402,12 +413,13 @@ async def test_chats_settings_signatures_and_discussion_group_service() -> None:
         discussion_group="@disc_group",
         dry_run=True,
         authorizer=_auth(["write"]),
+        resolver=_FakeResolver({"@disc_group": -100999}),  # type: ignore[arg-type]
     )
     assert isinstance(dry, dict)
     assert_dry_run_envelope(dry, command="chats.set_settings")
     assert dry["resolved"]["signatures_enabled"] is True
     assert dry["resolved"]["profiles_enabled"] is True
-    assert dry["resolved"]["discussion_group"] == "@disc_group"
+    assert dry["resolved"]["discussion_group"] == -100999
     assert backend.calls == []
 
     # Live link + signatures

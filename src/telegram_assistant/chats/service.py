@@ -652,6 +652,14 @@ async def set_chat_settings(
     if authorizer is not None:
         await authorizer.require(chat_id, AccessLevel.WRITE)
 
+    resolved_discussion_group_id: int | None = None
+    if normalized_discussion_group is not None:
+        resolved_discussion_group_id = await _resolve_chat_ref(
+            normalized_discussion_group, resolver
+        )
+        if authorizer is not None:
+            await authorizer.require(resolved_discussion_group_id, AccessLevel.WRITE)
+
     if dry_run:
         planned: list[str] = []
         warnings: list[str] = []
@@ -670,9 +678,9 @@ async def set_chat_settings(
                 f"set signatures_enabled={signatures_enabled}, "
                 f"profiles_enabled={profiles_enabled} on channel {chat_id}"
             )
-        if normalized_discussion_group is not None:
+        if resolved_discussion_group_id is not None:
             planned.append(
-                f"link discussion group {normalized_discussion_group!r} to channel {chat_id}"
+                f"link discussion group {resolved_discussion_group_id!r} to channel {chat_id}"
             )
         elif unlink_discussion_group:
             planned.append(f"unlink discussion group from channel {chat_id}")
@@ -692,7 +700,7 @@ async def set_chat_settings(
                 "view_forum_as_messages": view_forum_as_messages,
                 "signatures_enabled": signatures_enabled,
                 "profiles_enabled": profiles_enabled,
-                "discussion_group": normalized_discussion_group,
+                "discussion_group": resolved_discussion_group_id,
                 "unlink_discussion_group": unlink_discussion_group or None,
             },
             planned_actions=planned,
@@ -727,18 +735,13 @@ async def set_chat_settings(
             applied.append("signatures_enabled")
         if profiles_enabled is not None:
             applied.append("profiles_enabled")
-    if normalized_discussion_group is not None:
+    if resolved_discussion_group_id is not None:
         disc_method = getattr(backend, "set_discussion_group", None)
         if not callable(disc_method):
             raise NotImplementedError(
                 "chat manage backend does not implement set_discussion_group"
             )
-        resolved_group_ref: str | int = normalized_discussion_group
-        if resolver is not None and isinstance(normalized_discussion_group, str):
-            resolved_group_ref = (
-                await resolver.resolve(normalized_discussion_group)
-            ).chat_id
-        await disc_method(chat_id=chat_id, group_ref=resolved_group_ref)
+        await disc_method(chat_id=chat_id, group_ref=resolved_discussion_group_id)
         applied.append("discussion_group")
     elif unlink_discussion_group:
         disc_method = getattr(backend, "set_discussion_group", None)
@@ -762,7 +765,7 @@ async def set_chat_settings(
         view_forum_as_messages=view_forum_as_messages,
         signatures_enabled=signatures_enabled,
         profiles_enabled=profiles_enabled,
-        discussion_group=normalized_discussion_group,
+        discussion_group=resolved_discussion_group_id,
         unlink_discussion_group=True if unlink_discussion_group else None,
         applied=applied,
     )
@@ -979,6 +982,11 @@ def _validate_user_ref(user_ref: str | int) -> str | int:
     text = str(user_ref).strip()
     if not text:
         raise ValueError("user_ref must not be empty")
+    if text.lstrip("-").isdigit():
+        uid = int(text)
+        if uid <= 0:
+            raise ValueError("numeric user_ref must be a positive integer")
+        return uid
     return text
 
 
@@ -1192,10 +1200,10 @@ async def delete_chat(
     authorizer: Authorizer | None = None,
     resolver: EntityResolver | None = None,
 ) -> DeleteChatResult | dict[str, Any]:
-    """Permanently delete a supergroup/channel or basic group for all members (WRITE-gated)."""
+    """Permanently delete a supergroup/channel or basic group for all members (DELETE-gated)."""
     chat_id = await _resolve_chat_ref(chat_ref, resolver)
     if authorizer is not None:
-        await authorizer.require(chat_id, AccessLevel.WRITE)
+        await authorizer.require(chat_id, AccessLevel.DELETE)
 
     if dry_run:
         warnings = [

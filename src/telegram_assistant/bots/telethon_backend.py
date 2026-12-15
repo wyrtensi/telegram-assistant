@@ -21,6 +21,7 @@ from telegram_assistant.telegram_client.errors import (
     classify_account_safety_error,
     translate_rpc_error,
 )
+from telegram_assistant.telegram_client.rights import build_rights
 from telegram_assistant.topics.service import TopicSummary
 from telegram_assistant.topics.telethon_backend import TelethonTopicBackend
 
@@ -195,26 +196,29 @@ class TelethonBotBackend:
                 raise self._translate_error(exc) from exc
             return
 
-        rights = ChatAdminRights(
-            change_info=change_info,
-            post_messages=post_messages,
-            edit_messages=edit_messages,
-            delete_messages=delete_messages,
-            ban_users=ban_users,
-            invite_users=invite_users,
-            pin_messages=pin_messages,
-            add_admins=add_admins,
-            anonymous=anonymous,
-            manage_call=manage_call,
-            other=other,
-            manage_topics=manage_topics,
-            post_stories=post_stories,
-            edit_stories=edit_stories,
-            delete_stories=delete_stories,
-            manage_direct_messages=manage_direct_messages,
-            manage_ranks=manage_ranks,
-            manage_linked_peers=manage_linked_peers,
-            manage_welcome_messages=manage_welcome_messages,
+        rights = build_rights(
+            ChatAdminRights,
+            {
+                "change_info": change_info,
+                "post_messages": post_messages,
+                "edit_messages": edit_messages,
+                "delete_messages": delete_messages,
+                "ban_users": ban_users,
+                "invite_users": invite_users,
+                "pin_messages": pin_messages,
+                "add_admins": add_admins,
+                "anonymous": anonymous,
+                "manage_call": manage_call,
+                "other": other,
+                "manage_topics": manage_topics,
+                "post_stories": post_stories,
+                "edit_stories": edit_stories,
+                "delete_stories": delete_stories,
+                "manage_direct_messages": manage_direct_messages,
+                "manage_ranks": manage_ranks,
+                "manage_linked_peers": manage_linked_peers,
+                "manage_welcome_messages": manage_welcome_messages,
+            },
         )
         try:
             await self._client(
@@ -262,10 +266,20 @@ class TelethonBotBackend:
                 username = (
                     getattr(sender, "username", None) if sender is not None else None
                 )
+                raw_sender_id = getattr(msg, "sender_id", None)
+                if raw_sender_id is None and sender is not None:
+                    raw_sender_id = getattr(sender, "id", None)
+                sender_id = (
+                    int(raw_sender_id)
+                    if isinstance(raw_sender_id, int)
+                    and not isinstance(raw_sender_id, bool)
+                    else None
+                )
                 reply_to = getattr(msg, "reply_to_msg_id", None)
                 out.append(
                     {
                         "id": int(getattr(msg, "id", 0)),
+                        "sender_id": sender_id,
                         "sender_username": username,
                         "reply_to_msg_id": int(reply_to) if reply_to else None,
                         "text": getattr(msg, "message", "") or "",

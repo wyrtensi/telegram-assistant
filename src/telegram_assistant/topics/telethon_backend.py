@@ -248,10 +248,11 @@ class TelethonTopicBackend:
         offset_date: Any = None
         offset_id = 0
         offset_topic = 0
+        seen_ids: set[int] = set()
+        total: int | None = None
         out: list[TopicSummary] = []
-        # Paginate until Telegram returns fewer than ``batch_limit`` items or
-        # the caller's ``limit`` is satisfied. Without pagination, long-lived
-        # Planfix groups with >100 topics would silently truncate the list.
+        # Paginate until Telegram returns an empty page, the cursor stops
+        # advancing, the reported total is reached, or caller's limit is met.
         while True:
             batch_limit = (
                 min(page_size, limit - len(out))
@@ -274,8 +275,22 @@ class TelethonTopicBackend:
             except Exception as exc:
                 raise translate_rpc_error(exc) from exc
             page = list(getattr(result, "topics", None) or [])
+            if not page:
+                break
+            raw_count = getattr(result, "count", None)
+            if isinstance(raw_count, int):
+                total = raw_count
+            msg_dates = {
+                int(m.id): getattr(m, "date", None)
+                for m in (getattr(result, "messages", None) or ())
+                if getattr(m, "id", None) is not None
+            }
             for topic in page:
                 topic_id = getattr(topic, "id", None)
+                if isinstance(topic_id, int):
+                    if topic_id in seen_ids:
+                        continue
+                    seen_ids.add(topic_id)
                 title = getattr(topic, "title", None)
                 closed = bool(getattr(topic, "closed", False))
                 pinned = bool(getattr(topic, "pinned", False))
@@ -304,18 +319,31 @@ class TelethonTopicBackend:
                     )
             if limit is not None and len(out) >= limit:
                 return out[:limit]
-            if len(page) < batch_limit:
+            if total is not None and len(seen_ids) >= total:
                 break
             last = page[-1]
             last_id = getattr(last, "id", None)
-            if not isinstance(last_id, int) or last_id == offset_topic:
+            if not isinstance(last_id, int):
+                break
+            top_message = getattr(last, "top_message", None)
+            next_offset_id = int(top_message) if isinstance(top_message, int) else 0
+            if getattr(result, "order_by_create_date", False):
+                next_offset_date = getattr(last, "date", None)
+            else:
+                next_offset_date = msg_dates.get(
+                    next_offset_id, getattr(last, "date", None)
+                )
+            if (
+                next_offset_date,
+                next_offset_id,
+                last_id,
+            ) == (offset_date, offset_id, offset_topic) or last_id == offset_topic:
                 # Defensive guard: if the server doesn't advance the cursor,
                 # stop rather than spinning forever.
                 break
             offset_topic = last_id
-            top_message = getattr(last, "top_message", None)
-            offset_id = int(top_message) if isinstance(top_message, int) else 0
-            offset_date = getattr(last, "date", None)
+            offset_id = next_offset_id
+            offset_date = next_offset_date
         return out
 
     async def pin_topic(self, *, chat_id: int, topic_id: int, pinned: bool) -> None:

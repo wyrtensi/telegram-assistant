@@ -39,11 +39,13 @@ from telegram_assistant.chats import (
     set_default_banned_rights,
     transfer_chat_ownership,
 )
+from telegram_assistant.entities import AmbiguousEntityError, EntityNotFoundError
 from telegram_assistant.folders import FolderBackend
 from telegram_assistant.http_api.access import (
     build_authorizer,
     resolver_optional,
     translate_access_error,
+    translate_entity_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
 from telegram_assistant.http_api.groups import translate_safety_or_budget_error
@@ -372,6 +374,7 @@ async def inspect_chat_for_request(
             folder_name=folder_name,
             folder_id=folder_id,
             request=request,
+            translate_flood_wait=False,
         )
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)
@@ -542,6 +545,10 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except (AmbiguousEntityError, EntityNotFoundError) as exc:
+            translated = translate_entity_error(exc)
+            assert translated is not None
+            raise translated from exc
         except (BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None

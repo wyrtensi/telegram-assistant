@@ -412,9 +412,12 @@ async def _resolve_chat_id_generic(
     folder_name: str | None,
     folder_id: int | None,
     request: Request,
+    translate_flood_wait: bool = True,
 ) -> int:
     if entity is not None:
-        return await resolve_entity_chat_id(request, entity)
+        return await resolve_entity_chat_id(
+            request, entity, translate_flood_wait=translate_flood_wait
+        )
     if telegram_chat_id is not None:
         return telegram_chat_id
     folder_backend = _folder_backend_optional(request)
@@ -432,6 +435,23 @@ async def _resolve_chat_id_generic(
         )
     except FolderError as exc:
         raise _translate_folder_error(exc) from exc
+    except (BudgetExceededError, AccountSafetyError) as exc:
+        translated = translate_safety_or_budget_error(exc)
+        assert translated is not None
+        raise translated from exc
+    except FloodWaitError as exc:
+        if not translate_flood_wait:
+            raise
+        seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "error": "flood_wait",
+                "retry_after_seconds": seconds,
+                "message": str(exc),
+            },
+            headers={"Retry-After": str(int(max(1, round(seconds))))},
+        ) from exc
     return chat.chat_id
 
 
@@ -444,6 +464,21 @@ async def _enforce_write(request: Request, chat_id: int) -> None:
         await authorizer.require(chat_id, AccessLevel.WRITE)
     except AccessDenied as exc:
         raise translate_access_error(exc) from exc
+    except (BudgetExceededError, AccountSafetyError) as exc:
+        translated = translate_safety_or_budget_error(exc)
+        assert translated is not None
+        raise translated from exc
+    except FloodWaitError as exc:
+        seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "error": "flood_wait",
+                "retry_after_seconds": seconds,
+                "message": str(exc),
+            },
+            headers={"Retry-After": str(int(max(1, round(seconds))))},
+        ) from exc
 
 
 async def _resolve_chat_id(

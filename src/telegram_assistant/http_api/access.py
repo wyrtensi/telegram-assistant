@@ -27,6 +27,11 @@ from telegram_assistant.entities import (
     EntityResolver,
 )
 from telegram_assistant.folders import FolderBackend
+from telegram_assistant.telegram_client.errors import (
+    AccountSafetyError,
+    BudgetExceededError,
+)
+from telegram_assistant.worker.queue import FloodWaitError
 
 
 def resolver_optional(request: Request) -> EntityResolver | None:
@@ -149,11 +154,18 @@ def sent_message_registry(request: Request):
     return getattr(request.app.state, "sent_message_registry", None)
 
 
-async def resolve_entity_chat_id(request: Request, entity: str | int) -> int:
+async def resolve_entity_chat_id(
+    request: Request,
+    entity: str | int,
+    *,
+    translate_flood_wait: bool = True,
+) -> int:
     """Resolve an entity reference to a numeric ``chat_id`` for HTTP callers.
 
     Raises 503 when no resolver is wired (session unauthorized), 404/409 for
-    not-found / ambiguous references.
+    not-found / ambiguous references, 429 on FloodWaitError (unless disabled by
+    a route that maps throttles to 502 with retry-after), and 429/503 on
+    budget / account safety errors.
     """
     resolver = resolver_optional(request)
     if resolver is None:
@@ -167,6 +179,25 @@ async def resolve_entity_chat_id(request: Request, entity: str | int) -> int:
         translated = translate_entity_error(exc)
         assert translated is not None  # noqa: S101 - both branches handled above
         raise translated from exc
+    except (BudgetExceededError, AccountSafetyError) as exc:
+        from telegram_assistant.http_api.groups import translate_safety_or_budget_error
+
+        translated = translate_safety_or_budget_error(exc)
+        assert translated is not None  # noqa: S101
+        raise translated from exc
+    except FloodWaitError as exc:
+        if not translate_flood_wait:
+            raise
+        seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "error": "flood_wait",
+                "retry_after_seconds": seconds,
+                "message": str(exc),
+            },
+            headers={"Retry-After": str(int(max(1, round(seconds))))},
+        ) from exc
     return resolved.chat_id
 
 

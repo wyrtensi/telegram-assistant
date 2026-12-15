@@ -29,6 +29,7 @@ from telegram_assistant.telegram_client.errors import (
     classify_account_safety_error,
     translate_rpc_error,
 )
+from telegram_assistant.telegram_client.rights import build_rights
 from telegram_assistant.worker.queue import FloodWaitError
 
 # Telegram's RPC error class names that map to our domain errors. We match by
@@ -72,10 +73,9 @@ def _classify_rpc_error(
     translated = translate_rpc_error(exc, account_id=account_id)
     if translated is not exc and isinstance(translated, Exception):
         return translated
+    if isinstance(exc, FloodWaitError):
+        return exc
     name = type(exc).__name__
-    if name == "FloodWaitError":
-        seconds = getattr(exc, "seconds", 0) or 0
-        return FloodWaitError(float(seconds))
     if name in _PRIVACY_RPC_ERRORS:
         return MemberPrivacyError(str(exc) or name)
     if name in _ALREADY_PRESENT_RPC_ERRORS:
@@ -197,26 +197,29 @@ class TelethonMemberBackend:
             except Exception as exc:
                 raise self._classify(exc) from exc
             return
-        rights = ChatAdminRights(
-            change_info=change_info,
-            post_messages=post_messages,
-            edit_messages=edit_messages,
-            delete_messages=delete_messages,
-            ban_users=ban_users,
-            invite_users=invite_users,
-            pin_messages=pin_messages,
-            add_admins=add_admins,
-            anonymous=anonymous,
-            manage_call=manage_call,
-            other=other,
-            manage_topics=manage_topics,
-            post_stories=post_stories,
-            edit_stories=edit_stories,
-            delete_stories=delete_stories,
-            manage_direct_messages=manage_direct_messages,
-            manage_ranks=manage_ranks,
-            manage_linked_peers=manage_linked_peers,
-            manage_welcome_messages=manage_welcome_messages,
+        rights = build_rights(
+            ChatAdminRights,
+            {
+                "change_info": change_info,
+                "post_messages": post_messages,
+                "edit_messages": edit_messages,
+                "delete_messages": delete_messages,
+                "ban_users": ban_users,
+                "invite_users": invite_users,
+                "pin_messages": pin_messages,
+                "add_admins": add_admins,
+                "anonymous": anonymous,
+                "manage_call": manage_call,
+                "other": other,
+                "manage_topics": manage_topics,
+                "post_stories": post_stories,
+                "edit_stories": edit_stories,
+                "delete_stories": delete_stories,
+                "manage_direct_messages": manage_direct_messages,
+                "manage_ranks": manage_ranks,
+                "manage_linked_peers": manage_linked_peers,
+                "manage_welcome_messages": manage_welcome_messages,
+            },
         )
         try:
             await self._client(
@@ -259,26 +262,29 @@ class TelethonMemberBackend:
             except Exception as exc:
                 raise self._classify(exc) from exc
             return
-        rights = ChatAdminRights(
-            change_info=False,
-            post_messages=False,
-            edit_messages=False,
-            delete_messages=False,
-            ban_users=False,
-            invite_users=False,
-            pin_messages=False,
-            add_admins=False,
-            anonymous=False,
-            manage_call=False,
-            other=False,
-            manage_topics=False,
-            post_stories=False,
-            edit_stories=False,
-            delete_stories=False,
-            manage_direct_messages=False,
-            manage_ranks=False,
-            manage_linked_peers=False,
-            manage_welcome_messages=False,
+        rights = build_rights(
+            ChatAdminRights,
+            {
+                "change_info": False,
+                "post_messages": False,
+                "edit_messages": False,
+                "delete_messages": False,
+                "ban_users": False,
+                "invite_users": False,
+                "pin_messages": False,
+                "add_admins": False,
+                "anonymous": False,
+                "manage_call": False,
+                "other": False,
+                "manage_topics": False,
+                "post_stories": False,
+                "edit_stories": False,
+                "delete_stories": False,
+                "manage_direct_messages": False,
+                "manage_ranks": False,
+                "manage_linked_peers": False,
+                "manage_welcome_messages": False,
+            },
         )
         try:
             await self._client(
@@ -320,13 +326,13 @@ class TelethonMemberBackend:
         invite_users: bool = False,
         pin_messages: bool = False,
         manage_topics: bool = False,
-        send_photos: bool = False,
-        send_videos: bool = False,
-        send_roundvideos: bool = False,
-        send_audios: bool = False,
-        send_voices: bool = False,
-        send_docs: bool = False,
-        send_plain: bool = False,
+        send_photos: bool | None = None,
+        send_videos: bool | None = None,
+        send_roundvideos: bool | None = None,
+        send_audios: bool | None = None,
+        send_voices: bool | None = None,
+        send_docs: bool | None = None,
+        send_plain: bool | None = None,
         edit_rank: bool = False,
         send_reactions: bool = False,
         manage_linked_peers: bool = False,
@@ -347,31 +353,45 @@ class TelethonMemberBackend:
             raise
         except Exception as exc:
             raise self._classify(exc) from exc
-        restricted = ChatBannedRights(
-            until_date=until_date,
-            view_messages=False,
-            send_messages=send_messages,
-            send_media=send_media,
-            send_stickers=send_stickers,
-            send_gifs=send_gifs,
-            send_games=send_games,
-            send_inline=send_inline,
-            embed_links=embed_links,
-            send_polls=send_polls,
-            change_info=change_info,
-            invite_users=invite_users,
-            pin_messages=pin_messages,
-            manage_topics=manage_topics,
-            send_photos=send_photos,
-            send_videos=send_videos,
-            send_roundvideos=send_roundvideos,
-            send_audios=send_audios,
-            send_voices=send_voices,
-            send_docs=send_docs,
-            send_plain=send_plain,
-            edit_rank=edit_rank,
-            send_reactions=send_reactions,
-            manage_linked_peers=manage_linked_peers,
+
+        granular_raw: dict[str, tuple[bool | None, bool]] = {
+            "send_photos": (send_photos, send_media),
+            "send_videos": (send_videos, send_media),
+            "send_roundvideos": (send_roundvideos, send_media),
+            "send_audios": (send_audios, send_media),
+            "send_voices": (send_voices, send_media),
+            "send_docs": (send_docs, send_media),
+            "send_plain": (send_plain, send_messages),
+        }
+        inherited_optional = [k for k, (val, _) in granular_raw.items() if val is None]
+        granular_eff = {
+            k: (bool(fallback) if val is None else bool(val))
+            for k, (val, fallback) in granular_raw.items()
+        }
+
+        restricted = build_rights(
+            ChatBannedRights,
+            {
+                "until_date": until_date,
+                "view_messages": False,
+                "send_messages": send_messages,
+                "send_media": send_media,
+                "send_stickers": send_stickers,
+                "send_gifs": send_gifs,
+                "send_games": send_games,
+                "send_inline": send_inline,
+                "embed_links": embed_links,
+                "send_polls": send_polls,
+                "change_info": change_info,
+                "invite_users": invite_users,
+                "pin_messages": pin_messages,
+                "manage_topics": manage_topics,
+                **granular_eff,
+                "edit_rank": edit_rank,
+                "send_reactions": send_reactions,
+                "manage_linked_peers": manage_linked_peers,
+            },
+            optional_flags=inherited_optional,
         )
         try:
             await self._client(
@@ -408,16 +428,19 @@ class TelethonMemberBackend:
             except Exception as exc:
                 raise self._classify(exc) from exc
             return
-        banned = ChatBannedRights(
-            until_date=None,
-            view_messages=True,
-            send_messages=True,
-            send_media=True,
-            send_stickers=True,
-            send_gifs=True,
-            send_games=True,
-            send_inline=True,
-            embed_links=True,
+        banned = build_rights(
+            ChatBannedRights,
+            {
+                "until_date": None,
+                "view_messages": True,
+                "send_messages": True,
+                "send_media": True,
+                "send_stickers": True,
+                "send_gifs": True,
+                "send_games": True,
+                "send_inline": True,
+                "embed_links": True,
+            },
         )
         try:
             await self._client(
@@ -649,7 +672,15 @@ class TelethonMemberListBackend:
                 return None
             return _to_participant(raw, users, _channel_role(raw))
         if kind == "InputPeerChat":
-            target_id = getattr(member, "user_id", None)
+            if type(member).__name__ == "InputPeerSelf":
+                try:
+                    me = await self._client.get_me()
+                except Exception as exc:
+                    raise _classify_rpc_error(exc) from exc
+                raw_me_id = getattr(me, "id", None)
+                target_id = int(raw_me_id) if raw_me_id is not None else None
+            else:
+                target_id = getattr(member, "user_id", None)
             roster = await self._chat_participants(
                 peer, limit=_BASIC_CHAT_ROSTER_CAP, query=None, filter="all"
             )
@@ -715,13 +746,13 @@ class TelethonMemberListBackend:
             except Exception as exc:
                 raise _classify_rpc_error(exc) from exc
 
-            raw_participants = list(getattr(page, "participants", ()) or ())
-            if not raw_participants:
-                exhausted = True
-                break
             count = getattr(page, "count", None)
             if count is not None:
                 total = int(count)
+            raw_participants = list(getattr(page, "participants", ()) or ())
+            if not raw_participants:
+                exhausted = total is None or offset >= total
+                break
             users = {u.id: u for u in getattr(page, "users", ()) or ()}
 
             for raw in raw_participants:

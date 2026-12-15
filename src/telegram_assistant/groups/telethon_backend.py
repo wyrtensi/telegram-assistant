@@ -22,6 +22,7 @@ from telegram_assistant.telegram_client.errors import (
     classify_account_safety_error,
     translate_flood_wait,
 )
+from telegram_assistant.telegram_client.rights import build_rights
 
 
 def _check_missing_invitees(result: Any, *, user: str) -> None:
@@ -245,26 +246,29 @@ class TelethonGroupBackend:
             except Exception as exc:
                 raise self._translate_error(exc) from exc
             return
-        rights = ChatAdminRights(
-            change_info=change_info,
-            post_messages=post_messages,
-            edit_messages=edit_messages,
-            delete_messages=delete_messages,
-            ban_users=ban_users,
-            invite_users=invite_users,
-            pin_messages=pin_messages,
-            add_admins=add_admins,
-            anonymous=anonymous,
-            manage_call=manage_call,
-            other=other,
-            manage_topics=manage_topics,
-            post_stories=post_stories,
-            edit_stories=edit_stories,
-            delete_stories=delete_stories,
-            manage_direct_messages=manage_direct_messages,
-            manage_ranks=manage_ranks,
-            manage_linked_peers=manage_linked_peers,
-            manage_welcome_messages=manage_welcome_messages,
+        rights = build_rights(
+            ChatAdminRights,
+            {
+                "change_info": change_info,
+                "post_messages": post_messages,
+                "edit_messages": edit_messages,
+                "delete_messages": delete_messages,
+                "ban_users": ban_users,
+                "invite_users": invite_users,
+                "pin_messages": pin_messages,
+                "add_admins": add_admins,
+                "anonymous": anonymous,
+                "manage_call": manage_call,
+                "other": other,
+                "manage_topics": manage_topics,
+                "post_stories": post_stories,
+                "edit_stories": edit_stories,
+                "delete_stories": delete_stories,
+                "manage_direct_messages": manage_direct_messages,
+                "manage_ranks": manage_ranks,
+                "manage_linked_peers": manage_linked_peers,
+                "manage_welcome_messages": manage_welcome_messages,
+            },
         )
         try:
             await self._client(
@@ -307,26 +311,29 @@ class TelethonGroupBackend:
             except Exception as exc:
                 raise self._translate_error(exc) from exc
             return
-        rights = ChatAdminRights(
-            change_info=False,
-            post_messages=False,
-            edit_messages=False,
-            delete_messages=False,
-            ban_users=False,
-            invite_users=False,
-            pin_messages=False,
-            add_admins=False,
-            anonymous=False,
-            manage_call=False,
-            other=False,
-            manage_topics=False,
-            post_stories=False,
-            edit_stories=False,
-            delete_stories=False,
-            manage_direct_messages=False,
-            manage_ranks=False,
-            manage_linked_peers=False,
-            manage_welcome_messages=False,
+        rights = build_rights(
+            ChatAdminRights,
+            {
+                "change_info": False,
+                "post_messages": False,
+                "edit_messages": False,
+                "delete_messages": False,
+                "ban_users": False,
+                "invite_users": False,
+                "pin_messages": False,
+                "add_admins": False,
+                "anonymous": False,
+                "manage_call": False,
+                "other": False,
+                "manage_topics": False,
+                "post_stories": False,
+                "edit_stories": False,
+                "delete_stories": False,
+                "manage_direct_messages": False,
+                "manage_ranks": False,
+                "manage_linked_peers": False,
+                "manage_welcome_messages": False,
+            },
         )
         try:
             await self._client(
@@ -424,22 +431,85 @@ class TelethonGroupBackend:
         allow_create_topics: bool,
         allow_pin_messages: bool,
     ) -> None:
+        from telethon.tl.functions.channels import GetFullChannelRequest
         from telethon.tl.functions.messages import (
             EditChatDefaultBannedRightsRequest,
+            GetFullChatRequest,
         )
         from telethon.tl.types import ChatBannedRights
 
         try:
             channel = await self._client.get_input_entity(chat_id)
+            if type(channel).__name__ == "InputPeerChat":
+                fetched = await self._client(
+                    GetFullChatRequest(chat_id=channel.chat_id)
+                )
+            else:
+                fetched = await self._client(
+                    GetFullChannelRequest(channel=channel)
+                )
         except Exception as exc:
             raise self._translate_error(exc) from exc
-        # An allowed action maps to a *cleared* banned-rights flag. We only
-        # touch the two flags we manage and leave every other default right at
-        # its standard (unbanned) value.
-        rights = ChatBannedRights(
-            until_date=None,
-            manage_topics=not allow_create_topics,
-            pin_messages=not allow_pin_messages,
+
+        chats = list(getattr(fetched, "chats", None) or ())
+        full_chat = getattr(fetched, "full_chat", None)
+        target_id = (
+            int(getattr(full_chat, "id", 0) or 0) if full_chat is not None else 0
+        )
+        entity = next(
+            (c for c in chats if int(getattr(c, "id", 0) or 0) == target_id),
+            None,
+        )
+        if entity is None and len(chats) == 1:
+            entity = chats[0]
+        current_rights = getattr(entity, "default_banned_rights", None)
+
+        params = inspect.signature(ChatBannedRights.__init__).parameters
+        has_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        explicit_flags = [
+            name for name in params if name not in {"self", "until_date", "kwargs"}
+        ]
+        rights_kwargs: dict[str, Any] = {
+            "until_date": getattr(current_rights, "until_date", None),
+        }
+        if current_rights is not None:
+            if explicit_flags and not has_var_kw:
+                source_flags = explicit_flags
+            else:
+                to_dict = getattr(current_rights, "to_dict", None)
+                if callable(to_dict):
+                    raw_map = to_dict()
+                    source_flags = [
+                        str(k)
+                        for k in (raw_map if isinstance(raw_map, dict) else {})
+                        if not str(k).startswith("_") and str(k) != "until_date"
+                    ]
+                else:
+                    source_flags = [
+                        k
+                        for k in vars(current_rights)
+                        if not k.startswith("_") and k != "until_date"
+                    ]
+            for flag in source_flags:
+                if hasattr(current_rights, flag):
+                    val = getattr(current_rights, flag)
+                    if val is not None:
+                        rights_kwargs[flag] = val
+        else:
+            # Newly created supergroups forbid ordinary members from changing
+            # chat info; preserve that default if GetFullChannel returned None.
+            rights_kwargs["change_info"] = True
+
+        # An allowed action maps to a *cleared* banned-rights flag. Patch only
+        # the two flags managed here while preserving all other default rights.
+        rights_kwargs["manage_topics"] = not allow_create_topics
+        rights_kwargs["pin_messages"] = not allow_pin_messages
+        rights = build_rights(
+            ChatBannedRights,
+            rights_kwargs,
+            required_flags=("manage_topics", "pin_messages"),
         )
         try:
             await self._client(
@@ -459,10 +529,20 @@ class TelethonGroupBackend:
                 username = (
                     getattr(sender, "username", None) if sender is not None else None
                 )
+                raw_sender_id = getattr(msg, "sender_id", None)
+                if raw_sender_id is None and sender is not None:
+                    raw_sender_id = getattr(sender, "id", None)
+                sender_id = (
+                    int(raw_sender_id)
+                    if isinstance(raw_sender_id, int)
+                    and not isinstance(raw_sender_id, bool)
+                    else None
+                )
                 reply_to = getattr(msg, "reply_to_msg_id", None)
                 out.append(
                     {
                         "id": int(getattr(msg, "id", 0)),
+                        "sender_id": sender_id,
                         "sender_username": username,
                         "reply_to_msg_id": int(reply_to) if reply_to else None,
                         "text": getattr(msg, "message", "") or "",
@@ -496,21 +576,27 @@ class TelethonGroupBackend:
         from telethon.errors import (
             ChannelInvalidError,
             ChannelPrivateError,
+            ChatForbiddenError,
+            ChatIdInvalidError,
             PeerIdInvalidError,
         )
         from telethon.tl.functions.channels import GetFullChannelRequest
+        from telethon.tl.functions.messages import GetFullChatRequest
 
         try:
             channel = await self._client.get_input_entity(chat_id)
-            await self._client(GetFullChannelRequest(channel=channel))
+            if type(channel).__name__ == "InputPeerChat":
+                await self._client(GetFullChatRequest(chat_id=channel.chat_id))
+            else:
+                await self._client(GetFullChannelRequest(channel=channel))
         except Exception as exc:
             translated = self._translate_error(exc)
             if translated is not exc:
                 # A FLOOD_WAIT or account safety error was translated — re-raise it.
                 raise translated from exc
             # The chat is gone when Telegram reports the channel/peer is
-            # invalid, private, or unknown, or when entity resolution can't
-            # find it (``get_input_entity`` raises ``ValueError``). Match the
+            # invalid, private, forbidden, or unknown, or when entity resolution
+            # can't find it (``get_input_entity`` raises ``ValueError``). Match
             # concrete exception types rather than sniffing message strings,
             # which drift across Telethon versions and locales. Anything else
             # is unexpected and propagates unchanged.
@@ -519,6 +605,8 @@ class TelethonGroupBackend:
                 (
                     ChannelInvalidError,
                     ChannelPrivateError,
+                    ChatForbiddenError,
+                    ChatIdInvalidError,
                     PeerIdInvalidError,
                     ValueError,
                 ),

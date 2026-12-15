@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
@@ -52,6 +51,7 @@ from telegram_assistant.http_api.access import (
 )
 from telegram_assistant.http_api.auth import BearerAuth
 from telegram_assistant.messages.pacing import Pacer
+from telegram_assistant.observability.logging import get_logger
 from telegram_assistant.persistence.store import OperationStore
 from telegram_assistant.telegram_client.errors import (
     AccountSafetyError,
@@ -60,7 +60,7 @@ from telegram_assistant.telegram_client.errors import (
 )
 from telegram_assistant.worker.queue import FloodWaitError
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _first_or_none(value: int | str | list[str] | None) -> str | None:
@@ -329,6 +329,21 @@ async def _resolve_rename_chat_id(body: GroupRenameBody, request: Request) -> in
         )
     except FolderError as exc:
         raise _translate_folder_error(exc) from exc
+    except (BudgetExceededError, AccountSafetyError) as exc:
+        translated = translate_safety_or_budget_error(exc)
+        assert translated is not None
+        raise translated from exc
+    except FloodWaitError as exc:
+        seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "error": "flood_wait",
+                "retry_after_seconds": seconds,
+                "message": str(exc),
+            },
+            headers={"Retry-After": str(int(max(1, round(seconds))))},
+        ) from exc
     return chat.chat_id
 
 
@@ -339,13 +354,24 @@ def build_router() -> APIRouter:
     async def create(
         body: GroupCreateBody, request: Request
     ) -> dict[str, Any]:
-        # Request log to aid debugging the live integration: the path plus the
-        # parsed input args (structlog's redaction processor scrubs the bearer
-        # token and invite/t.me links before serialization).
+        # Structured request summary without raw PII, phone numbers, titles, or invite links.
         logger.info(
-            "group create request path=%s args=%s",
-            request.url.path,
-            body.model_dump(),
+            "group_create_request",
+            path=request.url.path,
+            has_external_ref=body.effective_external_ref is not None,
+            has_about=bool(body.about),
+            admins_count=len(body.admins),
+            members_count=len(body.members),
+            managers_count=len(body.managers),
+            contacts_count=len(body.contacts),
+            skip_reserve=body.skip_reserve,
+            skip_folder=body.skip_folder,
+            has_folder_name=bool(body.folder_name),
+            enable_topics=body.enable_topics,
+            topics_layout=body.topics_layout,
+            create_invite_link=body.create_invite_link,
+            invite_only=body.invite_only,
+            has_telegram_id=body.effective_telegram_id is not None,
         )
         config = request.app.state.config
         backend, folder_backend = _backends_or_503(request)
@@ -679,6 +705,10 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except GroupRenamePending as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,

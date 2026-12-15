@@ -21,7 +21,9 @@ from telegram_assistant.chats.service import (
     AdminLogEntry,
     ChatInfo,
 )
+from telegram_assistant.members.service import BasicGroupUnsupportedError
 from telegram_assistant.telegram_client.errors import translate_rpc_error
+from telegram_assistant.telegram_client.rights import build_rights
 
 #: Never leaves the process: a peer credential, not metadata.
 _REDACTED_RAW_KEYS = frozenset({"access_hash"})
@@ -652,11 +654,30 @@ class TelethonChatManageBackend:
             ),
         )
 
+    async def _require_channel_peer(self, chat_id: int, *, operation: str) -> Any:
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind == "InputPeerChat":
+            raise BasicGroupUnsupportedError(
+                f"Telegram basic groups do not support {operation}; "
+                "run `chats migrate-to-supergroup` first"
+            )
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} does not support {operation} "
+                f"(resolved to {kind}); supergroup/channel required"
+            )
+        return peer
+
     async def leave_chat(self, *, chat_id: int) -> None:
         from telethon.tl import functions, types
 
         peer = await self._peer(chat_id)
         kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} cannot be left as a group/channel (resolved to {kind})"
+            )
         if kind == "InputPeerChat":
             request: Any = functions.messages.DeleteChatUserRequest(
                 chat_id=peer.chat_id,
@@ -669,7 +690,7 @@ class TelethonChatManageBackend:
     async def set_slowmode(self, *, chat_id: int, seconds: int) -> None:
         from telethon.tl import functions
 
-        peer = await self._peer(chat_id)
+        peer = await self._require_channel_peer(chat_id, operation="slowmode")
         await self._call_rpc(
             functions.channels.ToggleSlowModeRequest(channel=peer, seconds=seconds)
         )
@@ -685,7 +706,7 @@ class TelethonChatManageBackend:
     async def set_hidden_prehistory(self, *, chat_id: int, enabled: bool) -> None:
         from telethon.tl import functions
 
-        peer = await self._peer(chat_id)
+        peer = await self._require_channel_peer(chat_id, operation="hidden_prehistory")
         await self._call_rpc(
             functions.channels.TogglePreHistoryHiddenRequest(
                 channel=peer, enabled=enabled
@@ -695,7 +716,9 @@ class TelethonChatManageBackend:
     async def set_participants_hidden(self, *, chat_id: int, enabled: bool) -> None:
         from telethon.tl import functions
 
-        peer = await self._peer(chat_id)
+        peer = await self._require_channel_peer(
+            chat_id, operation="participants_hidden"
+        )
         await self._call_rpc(
             functions.channels.ToggleParticipantsHiddenRequest(
                 channel=peer, enabled=enabled
@@ -705,7 +728,7 @@ class TelethonChatManageBackend:
     async def set_antispam(self, *, chat_id: int, enabled: bool) -> None:
         from telethon.tl import functions
 
-        peer = await self._peer(chat_id)
+        peer = await self._require_channel_peer(chat_id, operation="antispam")
         await self._call_rpc(
             functions.channels.ToggleAntiSpamRequest(channel=peer, enabled=enabled)
         )
@@ -713,7 +736,7 @@ class TelethonChatManageBackend:
     async def set_join_to_send(self, *, chat_id: int, enabled: bool) -> None:
         from telethon.tl import functions
 
-        peer = await self._peer(chat_id)
+        peer = await self._require_channel_peer(chat_id, operation="join_to_send")
         await self._call_rpc(
             functions.channels.ToggleJoinToSendRequest(channel=peer, enabled=enabled)
         )
@@ -721,7 +744,7 @@ class TelethonChatManageBackend:
     async def set_join_request(self, *, chat_id: int, enabled: bool) -> None:
         from telethon.tl import functions
 
-        peer = await self._peer(chat_id)
+        peer = await self._require_channel_peer(chat_id, operation="join_request")
         await self._call_rpc(
             functions.channels.ToggleJoinRequestRequest(channel=peer, enabled=enabled)
         )
@@ -729,7 +752,7 @@ class TelethonChatManageBackend:
     async def set_forum_enabled(self, *, chat_id: int, enabled: bool) -> None:
         from telethon.tl import functions
 
-        peer = await self._peer(chat_id)
+        peer = await self._require_channel_peer(chat_id, operation="forum_enabled")
         toggle_cls = functions.channels.ToggleForumRequest
         params = inspect.signature(toggle_cls.__init__).parameters
         kwargs: dict[str, Any] = {"channel": peer, "enabled": enabled}
@@ -748,7 +771,9 @@ class TelethonChatManageBackend:
     ) -> None:
         from telethon.tl import functions
 
-        peer = await self._peer(chat_id)
+        peer = await self._require_channel_peer(
+            chat_id, operation="view_forum_as_messages"
+        )
         await self._call_rpc(
             functions.channels.ToggleViewForumAsMessagesRequest(
                 channel=peer, enabled=enabled
@@ -937,7 +962,7 @@ class TelethonChatManageBackend:
                 dict.fromkeys((*DEFAULT_BANNED_RIGHT_FIELDS, *allowed.keys()))
             )
         else:
-            candidate_flags = explicit_flags
+            candidate_flags = list(dict.fromkeys((*explicit_flags, *allowed.keys())))
 
         rights_kwargs: dict[str, Any] = {
             "until_date": getattr(current_rights, "until_date", None)
@@ -950,7 +975,11 @@ class TelethonChatManageBackend:
                 if val is not None:
                     rights_kwargs[flag] = val
 
-        rights = rights_cls(**rights_kwargs)
+        rights = build_rights(
+            rights_cls,
+            rights_kwargs,
+            required_flags=allowed.keys(),
+        )
         await self._call_rpc(
             functions.messages.EditChatDefaultBannedRightsRequest(
                 peer=peer, banned_rights=rights
@@ -1022,8 +1051,16 @@ class TelethonChatManageBackend:
     async def _resolve_input_user(self, user_ref: str | int) -> tuple[Any, dict[str, Any]]:
         from telethon.tl import types
 
+        ref: str | int = user_ref
+        if isinstance(ref, str):
+            stripped = ref.strip()
+            if stripped.isdigit():
+                ref = int(stripped)
+            else:
+                ref = stripped
+
         try:
-            raw_peer = await self._client.get_input_entity(user_ref)
+            raw_peer = await self._client.get_input_entity(ref)
         except Exception as exc:
             self._raise_translated(exc)
 

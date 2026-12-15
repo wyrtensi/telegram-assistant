@@ -267,6 +267,7 @@ def build_router() -> APIRouter:
         )
 
         # Validate access upfront via initial replay so unauthorized/unavailable streams fail cleanly.
+        page_limit = 1000
         queue = bus.subscribe()
         try:
             initial = await read_authorized_events(
@@ -274,7 +275,7 @@ def build_router() -> APIRouter:
                 config,
                 runtime,
                 after=cursor,
-                limit=1000,
+                limit=page_limit,
                 account_id=account_id,
                 chat_id=chat_id,
                 topic_id=topic_id,
@@ -285,6 +286,9 @@ def build_router() -> APIRouter:
         except WatcherAccessUnavailable as exc:
             bus.unsubscribe(queue)
             raise HTTPException(503, detail={"error": "watcher_access_unavailable"}) from exc
+        except ValueError as exc:
+            bus.unsubscribe(queue)
+            raise HTTPException(400, detail={"error": "invalid_request", "message": str(exc)}) from exc
         except Exception:
             bus.unsubscribe(queue)
             raise
@@ -292,12 +296,45 @@ def build_router() -> APIRouter:
         async def event_generator() -> AsyncIterator[str]:
             sent = 0
             last_sent_id = cursor
+            replay_after = cursor
+            page = initial
             try:
-                for ev in initial["events"]:
-                    yield _format_sse_event(ev)
-                    last_sent_id = max(last_sent_id, int(ev["id"]))
-                    sent += 1
-                    if max_events is not None and sent >= max_events:
+                while True:
+                    page_events = page["events"]
+                    for ev in page_events:
+                        ev_id = int(ev["id"])
+                        if ev_id <= last_sent_id:
+                            continue
+                        yield _format_sse_event(ev)
+                        last_sent_id = ev_id
+                        sent += 1
+                        if max_events is not None and sent >= max_events:
+                            return
+                    next_after = int(page["next_cursor"])
+                    if len(page_events) < page_limit or next_after <= replay_after:
+                        break
+                    if await request.is_disconnected():
+                        return
+                    replay_after = next_after
+                    try:
+                        page = await read_authorized_events(
+                            store,
+                            config,
+                            runtime,
+                            after=replay_after,
+                            limit=page_limit,
+                            account_id=account_id,
+                            chat_id=chat_id,
+                            topic_id=topic_id,
+                            folder=folder,
+                            kinds=kinds,
+                            include_duplicates=include_duplicates,
+                        )
+                    except WatcherAccessUnavailable:
+                        yield (
+                            "event: error\n"
+                            'data: {"error": "watcher_access_unavailable"}\n\n'
+                        )
                         return
 
                 while True:

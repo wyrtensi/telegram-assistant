@@ -38,7 +38,11 @@ from telegram_assistant.telegram_client.roles import (
     RoleAssignmentStore,
     valid_role_request_id,
 )
-from telegram_assistant.telegram_client.session import ClientFactory, TelethonSessionManager
+from telegram_assistant.telegram_client.session import (
+    ClientFactory,
+    SessionLockError,
+    TelethonSessionManager,
+)
 from telegram_assistant.telegram_client.session_import import session_file_path
 
 logger = logging.getLogger(__name__)
@@ -513,6 +517,7 @@ class AccountRegistry:
             if isinstance(
                 exc,
                 (
+                    SessionLockError,
                     OSError,
                     sqlite3.Error,
                     AuthKeyError,

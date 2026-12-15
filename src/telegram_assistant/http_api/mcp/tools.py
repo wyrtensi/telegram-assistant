@@ -168,6 +168,7 @@ from telegram_assistant.http_api.members import (
     _member_backend_or_503,
     _member_list_backend_or_503,
     _member_remove_backend_or_503,
+    translate_member_error,
 )
 from telegram_assistant.http_api.members import (
     _folder_backend_optional as _member_folder_backend_optional,
@@ -521,6 +522,9 @@ def _raise_from_exception(exc: Exception) -> NoReturn:
     if translated is not None:
         _raise_from_http(translated)
     translated = translate_safety_or_budget_error(exc)
+    if translated is not None:
+        _raise_from_http(translated)
+    translated = translate_member_error(exc)
     if translated is not None:
         _raise_from_http(translated)
     if isinstance(exc, ProtectedAccountError):
@@ -1944,6 +1948,12 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         """Rename a Telegram supergroup (WRITE-gated, idempotent by target title)."""
         request = _request(provider)
         try:
+            _validate_chat_ref(
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
             # Reuse the group backend factory: rename is a thin WRITE op on the
             # supergroup, so no dedicated rename backend is warranted.
             backend, folder_backend = _group_backends_or_503(request)  # type: ignore[arg-type]
@@ -2044,6 +2054,12 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         """Create several forum topics in a Telegram group."""
         request = _request(provider)
         try:
+            _validate_chat_ref(
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
             parsed_items = [BulkTopicItemBody(**item) for item in items]
             body_items = [
                 BulkTopicItem(
@@ -2237,6 +2253,12 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 raise ValueError("provide exactly one of topic_id or topic_name")
             if topic_id is not None and topic_id <= 0:
                 raise ValueError("topic_id must be a positive integer")
+            _validate_chat_ref(
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
             backend = _topic_backend_or_503(request)  # type: ignore[arg-type]
             store = _topic_store_or_503(request)  # type: ignore[arg-type]
             chat_id = await _resolve_chat_id_generic(
@@ -2405,12 +2427,19 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 invite_link=invite_link,
                 invite_link_fallback=invite_link_fallback,
             )
+            eff_chat_id = _resolve_legacy_chat_id(
+                chat_id=chat_id, telegram_chat_id=telegram_chat_id
+            )
+            _validate_chat_ref(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
             backend = _member_backend_or_503(request)  # type: ignore[arg-type]
             store = _member_store_or_503(request)  # type: ignore[arg-type]
             resolved_chat_id = await _resolve_chat_id_generic(
-                telegram_chat_id=_resolve_legacy_chat_id(
-                    chat_id=chat_id, telegram_chat_id=telegram_chat_id
-                ),
+                telegram_chat_id=eff_chat_id,
                 chat_name=chat_name,
                 entity=entity,
                 folder_name=folder_name,
@@ -2488,12 +2517,19 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 operation_id=operation_id,
                 force=force,
             )
+            eff_chat_id = _resolve_legacy_chat_id(
+                chat_id=chat_id, telegram_chat_id=telegram_chat_id
+            )
+            _validate_chat_ref(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
             backend = _member_remove_backend_or_503(request)  # type: ignore[arg-type]
             store = _member_store_or_503(request)  # type: ignore[arg-type]
             resolved_chat_id = await _resolve_chat_id_generic(
-                telegram_chat_id=_resolve_legacy_chat_id(
-                    chat_id=chat_id, telegram_chat_id=telegram_chat_id
-                ),
+                telegram_chat_id=eff_chat_id,
                 chat_name=chat_name,
                 entity=entity,
                 folder_name=folder_name,
@@ -3382,13 +3418,13 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         invite_users: bool = False,
         pin_messages: bool = False,
         manage_topics: bool = False,
-        send_photos: bool = False,
-        send_videos: bool = False,
-        send_roundvideos: bool = False,
-        send_audios: bool = False,
-        send_voices: bool = False,
-        send_docs: bool = False,
-        send_plain: bool = False,
+        send_photos: bool | None = None,
+        send_videos: bool | None = None,
+        send_roundvideos: bool | None = None,
+        send_audios: bool | None = None,
+        send_voices: bool | None = None,
+        send_docs: bool | None = None,
+        send_plain: bool | None = None,
         edit_rank: bool = False,
         send_reactions: bool = False,
         manage_linked_peers: bool = False,
@@ -4893,7 +4929,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         folder_id: int | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Permanently delete a supergroup/channel or basic group for all members (requires force=True, WRITE-gated)."""
+        """Permanently delete a supergroup/channel or basic group for all members (requires force=True, DELETE-gated)."""
         request = _request(provider)
         try:
             body = ChatDeleteBody(

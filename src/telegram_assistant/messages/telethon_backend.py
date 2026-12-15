@@ -71,7 +71,12 @@ async def _fetch_full_rich_message(client: Any, peer: Any, msg_id: int) -> Any |
     try:
         result = await client(GetRichMessageRequest(peer=peer, id=msg_id))
     except Exception as exc:
-        if type(exc).__name__ == "FloodWaitError":
+        if type(exc).__name__ in {
+            "FloodWaitError",
+            "FloodPremiumWaitError",
+            "SlowModeWaitError",
+            "PacedFloodWaitError",
+        }:
             raise
         _log.warning(
             "rich message full body unavailable, rendering the preview",

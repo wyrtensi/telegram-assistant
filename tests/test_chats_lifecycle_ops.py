@@ -281,12 +281,21 @@ async def test_set_and_delete_chat_photo_validation_and_execution(tmp_path: Path
 async def test_delete_chat_requires_force_and_supports_dry_run() -> None:
     backend = _FakeLifecycleBackend()
 
+    # WRITE-only access is insufficient — chats delete is DELETE-gated
+    with pytest.raises(AccessDenied):
+        await delete_chat(
+            -100500,
+            force=True,
+            backend=backend,  # type: ignore[arg-type]
+            authorizer=_auth(["write"]),
+        )
+
     dry = await delete_chat(
         -100500,
         force=False,
         backend=backend,  # type: ignore[arg-type]
         dry_run=True,
-        authorizer=_auth(["write"]),
+        authorizer=_auth(["delete"]),
     )
     assert isinstance(dry, dict)
     assert_dry_run_envelope(dry, command="chats.delete")
@@ -298,14 +307,14 @@ async def test_delete_chat_requires_force_and_supports_dry_run() -> None:
             -100500,
             force=False,
             backend=backend,  # type: ignore[arg-type]
-            authorizer=_auth(["write"]),
+            authorizer=_auth(["delete"]),
         )
 
     res = await delete_chat(
         -100500,
         force=True,
         backend=backend,  # type: ignore[arg-type]
-        authorizer=_auth(["write"]),
+        authorizer=_auth(["delete"]),
     )
     assert isinstance(res, DeleteChatResult)
     assert res.chat_id == -100500

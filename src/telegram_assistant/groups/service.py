@@ -857,6 +857,11 @@ async def _execute_create(
             # FLOOD_WAIT or account safety error during population must surface
             # immediately rather than getting silently dropped into `skipped`.
             raise
+        except MemberAlreadyPresentError:
+            # Already in the chat — record as present so subsequent admin
+            # promotion still runs instead of skipping with `not_in_chat`.
+            members_added.append(user)
+            continue
         except Exception as exc:
             skipped.append(
                 {"step": "add_member", "user": user, "reason": str(exc)}

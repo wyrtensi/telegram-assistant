@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from telegram_assistant.access import AccessDenied
 from telegram_assistant.folders import FolderBackend
+from telegram_assistant.groups.service import InviteOnlyViolationError
 from telegram_assistant.http_api.access import (
     build_authorizer,
     resolve_entity_chat_id,
@@ -32,6 +33,8 @@ from telegram_assistant.members import (
     BulkMemberRemoveRequest,
     MemberAddBackend,
     MemberListBackend,
+    MemberNotPresentError,
+    MemberPrivacyError,
     MemberRemoveBackend,
     ProtectedAccountError,
     bulk_add_members,
@@ -150,13 +153,13 @@ class MemberRestrictBody(_MemberModerationBaseBody):
     invite_users: bool = False
     pin_messages: bool = False
     manage_topics: bool = False
-    send_photos: bool = False
-    send_videos: bool = False
-    send_roundvideos: bool = False
-    send_audios: bool = False
-    send_voices: bool = False
-    send_docs: bool = False
-    send_plain: bool = False
+    send_photos: bool | None = None
+    send_videos: bool | None = None
+    send_roundvideos: bool | None = None
+    send_audios: bool | None = None
+    send_voices: bool | None = None
+    send_docs: bool | None = None
+    send_plain: bool | None = None
     edit_rank: bool = False
     send_reactions: bool = False
     manage_linked_peers: bool = False
@@ -286,6 +289,27 @@ def _translate_flood_wait(exc: FloodWaitError) -> HTTPException:
     )
 
 
+def translate_member_error(exc: Exception) -> HTTPException | None:
+    """Map member domain errors to structured HTTP responses (or ``None``)."""
+    if isinstance(exc, MemberNotPresentError):
+        return HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": "member_not_present",
+                "message": str(exc),
+            },
+        )
+    if isinstance(exc, MemberPrivacyError):
+        return HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "member_privacy",
+                "message": str(exc),
+            },
+        )
+    return None
+
+
 def _worker_queue_for_request(request: Request) -> WorkerQueue:
     store = _store_or_503(request)
     config = getattr(request.app.state, "config", None)
@@ -353,6 +377,16 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except (MemberNotPresentError, MemberPrivacyError) as exc:
+            translated = translate_member_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -424,7 +458,11 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
-        except (BudgetExceededError, AccountSafetyError) as exc:
+        except (MemberNotPresentError, MemberPrivacyError) as exc:
+            translated = translate_member_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except (InviteOnlyViolationError, BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
             raise translated from exc
@@ -528,6 +566,10 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except (MemberNotPresentError, MemberPrivacyError) as exc:
+            translated = translate_member_error(exc)
+            assert translated is not None
+            raise translated from exc
         except (BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
@@ -606,6 +648,10 @@ def build_router() -> APIRouter:
                     "users": [body.user],
                 },
             ) from exc
+        except (MemberNotPresentError, MemberPrivacyError) as exc:
+            translated = translate_member_error(exc)
+            assert translated is not None
+            raise translated from exc
         except (BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
@@ -689,6 +735,10 @@ def build_router() -> APIRouter:
                     "users": [body.user],
                 },
             ) from exc
+        except (MemberNotPresentError, MemberPrivacyError) as exc:
+            translated = translate_member_error(exc)
+            assert translated is not None
+            raise translated from exc
         except (BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
@@ -730,6 +780,10 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except (MemberNotPresentError, MemberPrivacyError) as exc:
+            translated = translate_member_error(exc)
+            assert translated is not None
+            raise translated from exc
         except (BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
@@ -791,6 +845,10 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except (MemberNotPresentError, MemberPrivacyError) as exc:
+            translated = translate_member_error(exc)
+            assert translated is not None
+            raise translated from exc
         except (BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
@@ -852,6 +910,10 @@ def build_router() -> APIRouter:
                     "users": [body.user],
                 },
             ) from exc
+        except (MemberNotPresentError, MemberPrivacyError) as exc:
+            translated = translate_member_error(exc)
+            assert translated is not None
+            raise translated from exc
         except (BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None

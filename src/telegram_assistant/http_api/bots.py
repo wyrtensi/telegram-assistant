@@ -24,6 +24,7 @@ from telegram_assistant.http_api.access import (
 )
 from telegram_assistant.http_api.auth import BearerAuth
 from telegram_assistant.http_api.groups import translate_safety_or_budget_error
+from telegram_assistant.http_api.members import translate_member_error
 from telegram_assistant.http_api.topics import (
     _resolve_chat_id_generic,
     _translate_topic_resolution_error,
@@ -180,6 +181,9 @@ def _handle_bot_error(exc: Exception) -> HTTPException:
         return _translate_topic_resolution_error(exc)
     if isinstance(exc, FloodWaitError):
         return _translate_flood_wait(exc)
+    translated = translate_member_error(exc)
+    if translated is not None:
+        return translated
     translated = translate_safety_or_budget_error(exc)
     if translated is not None:
         return translated

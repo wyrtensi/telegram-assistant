@@ -134,9 +134,22 @@ _BANNED_MARKERS = (
     "SESSION_REVOKED",
     "AUTH_KEY_DUPLICATED",
 )
+_FROZEN_NAMES = frozenset(
+    {
+        "FrozenMethodInvalidError",
+        "FrozenParticipantMissingError",
+    }
+)
 _FROZEN_MARKERS = (
     "FROZEN_METHOD_INVALID",
     "FROZEN_PARTICIPANT_MISSING",
+)
+_FLOOD_WAIT_NAMES = frozenset(
+    {
+        "FloodWaitError",
+        "FloodPremiumWaitError",
+        "SlowModeWaitError",
+    }
 )
 
 
@@ -176,7 +189,9 @@ def classify_account_safety_error(
             quarantine_seconds=quarantine_seconds,
         )
 
-    if any(marker in combined_upper for marker in _FROZEN_MARKERS):
+    if cls_name in _FROZEN_NAMES or any(
+        marker in combined_upper for marker in _FROZEN_MARKERS
+    ):
         return AccountFrozenError(
             str(exc) or cls_name,
             account_id=account_id,
@@ -192,13 +207,17 @@ def classify_account_safety_error(
 
 
 def translate_flood_wait(exc: BaseException) -> BaseException:
-    """Return our ``FloodWaitError`` if *exc* is a Telethon ``FloodWaitError``.
+    """Return our ``FloodWaitError`` if *exc* is a Telethon flood-wait error.
 
-    Match by class name rather than ``isinstance`` so we don't have to import
-    Telethon at module load time. Telethon's exception carries a ``seconds``
-    attribute holding the wait window.
+    Already-translated domain ``FloodWaitError`` / ``PacedFloodWaitError``
+    instances are returned as-is without re-wrapping. Telethon's
+    ``FloodWaitError``, ``FloodPremiumWaitError``, and ``SlowModeWaitError``
+    are matched by class name so Telethon does not need to be imported at
+    module load time.
     """
-    if type(exc).__name__ == "FloodWaitError":
+    if isinstance(exc, FloodWaitError):
+        return exc
+    if type(exc).__name__ in _FLOOD_WAIT_NAMES:
         seconds = getattr(exc, "seconds", 0) or 0
         return FloodWaitError(float(seconds))
     return exc

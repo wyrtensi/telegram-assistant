@@ -674,9 +674,11 @@ def _ensure_state_stores(
       (read-through with TTL + stale fallback). Only built when an access policy
       is active: with allow-all there are no folder rules, so the cache is never
       consulted and building the DB would only create stray files.
-    * ``rate_gate_store`` — the cross-process pin/unpin pacing gate (a CLI
-      one-shot and this server drive the same account, hence SQLite rather than
-      in-memory state). Only built when ``pin_min_interval_seconds > 0``.
+    * ``rate_gate_store`` — the cross-process pacing, budget, and account
+      safety quarantine store (a CLI one-shot and this server drive the same
+      account, hence SQLite rather than in-memory state). Always initialized
+      best-effort so TTL pacing and safety quarantine persistence work even
+      when pin pacing is disabled.
 
     Called at startup *and* from the hot-reload swap, because an edit can switch
     on an access policy or pacing that was off when the process started; a slot
@@ -704,14 +706,7 @@ def _ensure_state_stores(
             )
             app.state.folder_membership_cache = None
 
-    if getattr(app.state, "rate_gate_store", None) is None and (
-        float(getattr(config.telegram, "pin_min_interval_seconds", 0.0)) > 0
-        or float(getattr(config.telegram, "group_create_min_interval_seconds", 0.0)) > 0
-        or int(getattr(config.telegram, "group_create_hourly_limit", 0)) > 0
-        or int(getattr(config.telegram, "group_create_daily_limit", 0)) > 0
-        or float(getattr(config.telegram, "invite_min_interval_seconds", 0.0)) > 0
-        or int(getattr(config.telegram, "invite_daily_limit", 0)) > 0
-    ):
+    if getattr(app.state, "rate_gate_store", None) is None:
         try:
             app.state.rate_gate_store = RateGateStore(db_path, account_id=config.account_id)
         except Exception as exc:

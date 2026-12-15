@@ -1,6 +1,7 @@
 """Offline unit & surface tests for modern Telethon 1.46.0 (layer 228+) flags:
 - 7 new ChatAdminRights flags on members promote & bots add (default False)
-- 14 new ChatBannedRights flags on members restrict (default False; original 8 untouched)
+- 14 new ChatBannedRights flags on members restrict (7 Layer 152+ granular flags
+  inherit send_messages/send_media when None; 7 other flags default False)
 - 3 new flags on chats default-rights (send_reactions, edit_rank, manage_linked_peers)
 """
 
@@ -50,11 +51,7 @@ ORIGINAL_RESTRICT_FLAGS = (
     "send_polls",
 )
 
-NEW_RESTRICT_FLAGS = (
-    "change_info",
-    "invite_users",
-    "pin_messages",
-    "manage_topics",
+INHERITED_RESTRICT_FLAGS = (
     "send_photos",
     "send_videos",
     "send_roundvideos",
@@ -62,10 +59,19 @@ NEW_RESTRICT_FLAGS = (
     "send_voices",
     "send_docs",
     "send_plain",
+)
+
+DEFAULT_FALSE_RESTRICT_FLAGS = (
+    "change_info",
+    "invite_users",
+    "pin_messages",
+    "manage_topics",
     "edit_rank",
     "send_reactions",
     "manage_linked_peers",
 )
+
+NEW_RESTRICT_FLAGS = DEFAULT_FALSE_RESTRICT_FLAGS + INHERITED_RESTRICT_FLAGS
 
 NEW_DEFAULT_RIGHT_FLAGS = (
     "send_reactions",
@@ -185,7 +191,8 @@ async def test_members_restrict_preserves_original_8_defaults_and_supports_14_ne
     client = _RecordingTelethonClient()
     backend = TelethonMemberBackend(client)
 
-    # Default call: original 8 are True, 14 new are False
+    # Default call: original 8 are True, 7 granular Layer 152+ flags inherit True,
+    # and the remaining 7 non-media/non-plain flags default to False.
     res_default = await restrict_member(
         backend=backend, chat_id=-100500, user="@member_one"
     )
@@ -195,7 +202,11 @@ async def test_members_restrict_preserves_original_8_defaults_and_supports_14_ne
     for flag in ORIGINAL_RESTRICT_FLAGS:
         assert res_default.details[flag] is True
         assert getattr(req_default.banned_rights, flag) is True
-    for flag in NEW_RESTRICT_FLAGS:
+    for flag in INHERITED_RESTRICT_FLAGS:
+        assert res_default.details[flag] is True
+        assert getattr(req_default.banned_rights, flag) is True
+    for flag in DEFAULT_FALSE_RESTRICT_FLAGS:
+        assert res_default.details[flag] is False
         assert getattr(req_default.banned_rights, flag) is False
 
     # Explicit True on new flags

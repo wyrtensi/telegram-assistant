@@ -21,6 +21,7 @@ from telegram_assistant.telegram_client.accounts import (
     probe_role_manager,
 )
 from telegram_assistant.telegram_client.roles import RoleAssignment, request_fingerprint
+from telegram_assistant.telegram_client.session import SessionLockError
 from telegram_assistant.worker.queue import FloodWaitError
 
 
@@ -371,6 +372,12 @@ class AccountDispatchMiddleware:
             await JSONResponse(
                 {"detail": {"error": "account_selection_error", "message": str(exc)}},
                 status_code=400,
+            )(scope, receive, send)
+            return
+        except SessionLockError as exc:
+            await JSONResponse(
+                {"detail": {"error": "session_locked", "message": str(exc)}},
+                status_code=503,
             )(scope, receive, send)
             return
         except HTTPException as exc:

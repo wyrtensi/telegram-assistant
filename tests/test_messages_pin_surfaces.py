@@ -847,9 +847,14 @@ def test_http_pin_no_pacing_when_interval_zero(tmp_path: Path) -> None:
             == 200
         )
     assert len(backend.pins) == 3
-    # Asserted structurally rather than on the wall clock: with pacing off the
-    # gate store is never even built, so no call could have booked a slot.
-    assert app.state.rate_gate_store is None
+    # RateGateStore is initialized for TTL/safety quarantine, but with pin
+    # pacing disabled (interval=0) no pin slots are booked in the rate_gate table.
+    assert app.state.rate_gate_store is not None
+    import sqlite3
+
+    with sqlite3.connect(app.state.rate_gate_store._database_path) as conn:
+        slot_count = conn.execute("SELECT COUNT(*) FROM rate_gate").fetchone()[0]
+    assert slot_count == 0
 
 
 def test_http_pin_flood_wait_reports_retry_after() -> None:

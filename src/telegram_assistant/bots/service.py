@@ -346,7 +346,7 @@ def _allowed_reserves(
 
 def _resolve_default_bot_ref(
     *,
-    bot_ref: str | None,
+    bot_ref: str | int | None,
     command_text: str,
     config: Any | None,
     plugins: PluginRegistry | None,
@@ -566,10 +566,19 @@ def _match_bot_reply(
     *,
     command_message_id: int,
     bot_handle: str | None,
+    bot_user_id: int | None = None,
 ) -> dict[str, Any] | None:
     def _is_target_bot(msg: dict[str, Any]) -> bool:
-        if bot_handle is None:
+        if bot_handle is None and bot_user_id is None:
             return True
+        if bot_user_id is not None:
+            raw_sid = msg.get("sender_id")
+            if raw_sid is not None and not isinstance(raw_sid, bool):
+                try:
+                    return int(raw_sid) == bot_user_id
+                except (TypeError, ValueError):
+                    return False
+            return False
         sender = str(msg.get("sender_username") or "").lstrip("@").lower()
         return sender == bot_handle
 
@@ -586,7 +595,7 @@ def _match_bot_reply(
     if direct is not None:
         return direct
 
-    if bot_handle is None:
+    if bot_handle is None and bot_user_id is None:
         return None
 
     after = [
@@ -640,7 +649,7 @@ async def bind_bot_command(
     backend: BotBackend,
     topic_id: int | None = None,
     topic_name: str | None = None,
-    bot_ref: str | None = None,
+    bot_ref: str | int | None = None,
     wait_seconds: float = 5.0,
     cleanup: bool = False,
     cleanup_delay_seconds: float = 0.0,
@@ -685,6 +694,11 @@ async def bind_bot_command(
     bot_handle = (
         normalized_bot.lstrip("@").lower()
         if normalized_bot is not None and normalized_bot.startswith("@")
+        else None
+    )
+    bot_user_id = (
+        int(normalized_bot)
+        if normalized_bot is not None and normalized_bot.isdigit()
         else None
     )
 
@@ -800,6 +814,7 @@ async def bind_bot_command(
             recent,
             command_message_id=command_message_id,
             bot_handle=bot_handle,
+            bot_user_id=bot_user_id,
         )
         if reply_msg is not None:
             break
