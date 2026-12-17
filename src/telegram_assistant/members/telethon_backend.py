@@ -48,6 +48,7 @@ _PRIVACY_RPC_ERRORS = {
     "UserPrivacyRestrictedError",
     "UserNotMutualContactError",
     "UserChannelsTooMuchError",
+    "BotGroupsBlockedError",
 }
 
 _ALREADY_PRESENT_RPC_ERRORS = {
@@ -79,8 +80,13 @@ def _classify_rpc_error(
     if isinstance(exc, FloodWaitError):
         return exc
     name = type(exc).__name__
-    if name in _PRIVACY_RPC_ERRORS:
+    if name in _PRIVACY_RPC_ERRORS or (
+        "BOT_ACCESS_RESTRICTED" in str(exc)
+        or getattr(exc, "message", "") == "BOT_ACCESS_RESTRICTED"
+    ):
         return MemberPrivacyError(str(exc) or name)
+    if name == "UserIdInvalidError":
+        return ValueError(str(exc) or name)
     if name in _ALREADY_PRESENT_RPC_ERRORS:
         return MemberAlreadyPresentError(str(exc) or name)
     if name in _NOT_PRESENT_RPC_ERRORS:

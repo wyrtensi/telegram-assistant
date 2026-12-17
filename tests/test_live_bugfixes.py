@@ -419,3 +419,96 @@ async def test_pacer_inline_wait_cutoff_message_distinguishes_cooldown_from_floo
     msg = str(exc_info.value)
     assert "pacing gate cooldown exceeds max inline wait" in msg
     assert "earlier FLOOD_WAIT" not in msg
+
+
+# ---------------------------------------------------------------------------
+# Bug #5: Bot/member RPC error translation (BOT_ACCESS_RESTRICTED / UserIdInvalidError)
+# ---------------------------------------------------------------------------
+
+
+class UserIdInvalidError(Exception):
+    pass
+
+
+class BotGroupsBlockedError(Exception):
+    pass
+
+
+class _BotAccessRestrictedRpc(Exception):
+    message = "BOT_ACCESS_RESTRICTED"
+
+
+def test_bot_and_member_backends_translate_restricted_and_invalid_user_errors() -> None:
+    from telegram_assistant.bots.telethon_backend import TelethonBotBackend
+    from telegram_assistant.members.service import MemberPrivacyError
+    from telegram_assistant.members.telethon_backend import _classify_rpc_error
+
+    bot_backend = TelethonBotBackend(SimpleNamespace())
+
+    for exc in (_BotAccessRestrictedRpc("RPCError 406: BOT_ACCESS_RESTRICTED"), BotGroupsBlockedError("blocked")):
+        translated_bot = bot_backend._translate_error(exc)
+        translated_member = _classify_rpc_error(exc)
+        assert isinstance(translated_bot, MemberPrivacyError)
+        assert isinstance(translated_member, MemberPrivacyError)
+
+    uid_exc = UserIdInvalidError("Invalid object ID for a user")
+    assert isinstance(bot_backend._translate_error(uid_exc), ValueError)
+    assert isinstance(_classify_rpc_error(uid_exc), ValueError)
+
+
+def test_http_bots_add_returns_structured_403_and_400_for_restricted_and_invalid_bot(
+    tmp_path: Path,
+) -> None:
+    from telegram_assistant.bots.service import BotInfo
+    from telegram_assistant.bots.telethon_backend import TelethonBotBackend
+
+    cfg = _make_config(tmp_path)
+
+    class FailingAddClient:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        async def get_entity(self, _ref: Any) -> Any:
+            return SimpleNamespace(id=1000000002, username="guarded_test_bot", first_name="Guarded Bot", bot=True)
+
+        async def get_input_entity(self, _ref: Any) -> Any:
+            return SimpleNamespace(channel_id=5742588924, user_id=1000000002, access_hash=1)
+
+        async def __call__(self, _req: Any) -> Any:
+            raise self._exc
+
+    # Case 1: 406 BOT_ACCESS_RESTRICTED -> HTTP 403 member_privacy
+    restricted_backend = TelethonBotBackend(
+        FailingAddClient(_BotAccessRestrictedRpc("RPCError 406: BOT_ACCESS_RESTRICTED"))
+    )
+    app_restricted = create_app(cfg, bot_backend_factory=lambda _req: restricted_backend)
+    with TestClient(app_restricted) as client:
+        resp_403 = client.post(
+            "/telegram/bots/add",
+            headers={"Authorization": "Bearer test-bearer-token"},
+            json={
+                "telegram_chat_id": 5742588924,
+                "bot": "@guarded_test_bot",
+                "start_param": "init",
+                "as_admin": False,
+            },
+        )
+    assert resp_403.status_code == 403
+    assert resp_403.json()["detail"]["error"] == "member_privacy"
+
+    # Case 2: UserIdInvalidError -> HTTP 400 (no 500 traceback)
+    invalid_backend = TelethonBotBackend(FailingAddClient(UserIdInvalidError("Invalid object ID for a user")))
+    app_invalid = create_app(cfg, bot_backend_factory=lambda _req: invalid_backend)
+    with TestClient(app_invalid) as client:
+        resp_400 = client.post(
+            "/telegram/bots/add",
+            headers={"Authorization": "Bearer test-bearer-token"},
+            json={
+                "telegram_chat_id": 5742588924,
+                "bot": "@guarded_test_bot",
+                "as_admin": False,
+            },
+        )
+    assert resp_400.status_code == 400
+    assert "Invalid object ID" in resp_400.json()["detail"]
+    assert isinstance(BotInfo(user_id=1), BotInfo)
