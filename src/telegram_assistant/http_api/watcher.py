@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+import weakref
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -36,16 +39,73 @@ class ConsumerAckBody(BaseModel):
     filters: dict[str, Any] | None = None
 
 
-def _build_store(request: Request) -> WatcherStore:
-    config = request.app.state.config
-    path = request.app.state.database_path or default_database_path(config)
+def _watcher_store_spec(state: Any) -> tuple[Path, tuple[str, int, int, bool]]:
+    config = state.config
+    path = Path(getattr(state, "database_path", None) or default_database_path(config))
     watcher_cfg = config.watcher
-    return WatcherStore(
+    retain = watcher_cfg.retain_event_count
+    retain_days = getattr(watcher_cfg, "retain_days", 30)
+    enable_fts = getattr(watcher_cfg, "enable_fts", False)
+    key = (str(path), retain, retain_days, enable_fts)
+    return path, key
+
+
+def _peek_shared_watcher_store(state: Any) -> WatcherStore | None:
+    path, key = _watcher_store_spec(state)
+    _path_str, retain, retain_days, enable_fts = key
+
+    watcher_obj = getattr(state, "watcher", None)
+    sup_store = getattr(watcher_obj, "store", None) if watcher_obj is not None else None
+    if (
+        isinstance(sup_store, WatcherStore)
+        and str(sup_store.path.resolve()) == str(path.resolve())
+        and sup_store.retain == retain
+        and sup_store.retain_days == retain_days
+        and sup_store.enable_fts == enable_fts
+    ):
+        try:
+            state.watcher_store = sup_store
+            state._watcher_store_key = key
+        except Exception:
+            pass
+        return sup_store
+
+    cached = getattr(state, "watcher_store", None)
+    cached_key = getattr(state, "_watcher_store_key", None)
+    if isinstance(cached, WatcherStore) and cached_key == key:
+        return cached
+    return None
+
+
+def get_shared_watcher_store(state: Any) -> WatcherStore:
+    cached = _peek_shared_watcher_store(state)
+    if cached is not None:
+        return cached
+    path, key = _watcher_store_spec(state)
+    _path_str, retain, retain_days, enable_fts = key
+    store = WatcherStore(
         path,
-        retain=watcher_cfg.retain_event_count,
-        retain_days=getattr(watcher_cfg, "retain_days", 30),
-        enable_fts=getattr(watcher_cfg, "enable_fts", False),
+        retain=retain,
+        retain_days=retain_days,
+        enable_fts=enable_fts,
     )
+    try:
+        state.watcher_store = store
+        state._watcher_store_key = key
+    except Exception:
+        pass
+    return store
+
+
+async def aget_shared_watcher_store(state: Any) -> WatcherStore:
+    cached = _peek_shared_watcher_store(state)
+    if cached is not None:
+        return cached
+    return await asyncio.to_thread(get_shared_watcher_store, state)
+
+
+def _build_store(request: Request) -> WatcherStore:
+    return get_shared_watcher_store(request.app.state)
 
 
 def _format_sse_event(event: dict[str, Any]) -> str:
@@ -142,7 +202,8 @@ def build_router() -> APIRouter:
 
     @router.get("/watcher/status")
     async def status(request: Request, account_id: str | None = None):
-        result = _build_store(request).status()
+        store = await aget_shared_watcher_store(request.app.state)
+        result = await asyncio.to_thread(store.status)
         if account_id is not None:
             result["watchers"] = [
                 item for item in result["watchers"] if item.get("account_id") == account_id
@@ -166,8 +227,9 @@ def build_router() -> APIRouter:
         q: str | None = None,
     ):
         try:
+            store = await aget_shared_watcher_store(request.app.state)
             return await read_authorized_events(
-                _build_store(request),
+                store,
                 request.app.state.config,
                 request.app.state.account_runtime,
                 after=after,
@@ -190,12 +252,15 @@ def build_router() -> APIRouter:
 
     @router.get("/watcher/consumers")
     async def list_consumers(request: Request):
-        return {"consumers": _build_store(request).list_consumers()}
+        store = await aget_shared_watcher_store(request.app.state)
+        return {"consumers": await asyncio.to_thread(store.list_consumers)}
 
     @router.post("/watcher/consumers/{consumer_id}/ack")
     async def ack_consumer(request: Request, consumer_id: str, body: ConsumerAckBody):
         try:
-            return _build_store(request).ack_consumer(
+            store = await aget_shared_watcher_store(request.app.state)
+            return await asyncio.to_thread(
+                store.ack_consumer,
                 consumer_id,
                 body.last_event_id,
                 filters=body.filters,
@@ -211,8 +276,12 @@ def build_router() -> APIRouter:
         limit: int = Query(100, ge=1, le=1000),
     ):
         try:
-            deliveries = _build_store(request).list_webhook_deliveries(
-                status=status, webhook_id=webhook_id, limit=limit
+            store = await aget_shared_watcher_store(request.app.state)
+            deliveries = await asyncio.to_thread(
+                store.list_webhook_deliveries,
+                status=status,
+                webhook_id=webhook_id,
+                limit=limit,
             )
         except ValueError as exc:
             raise HTTPException(400, detail={"error": "invalid_request", "message": str(exc)}) from exc
@@ -221,7 +290,8 @@ def build_router() -> APIRouter:
     @router.post("/watcher/webhooks/deliveries/{delivery_id}/replay")
     async def replay_webhook_delivery(request: Request, delivery_id: int):
         try:
-            replayed = _build_store(request).replay_webhook_delivery(delivery_id)
+            store = await aget_shared_watcher_store(request.app.state)
+            replayed = await asyncio.to_thread(store.replay_webhook_delivery, delivery_id)
         except ValueError as exc:
             raise HTTPException(
                 409,
@@ -246,7 +316,7 @@ def build_router() -> APIRouter:
         max_events: int | None = Query(None, ge=1),
         last_event_id: str | None = Header(None, alias="Last-Event-ID"),
     ):
-        store = _build_store(request)
+        store = await aget_shared_watcher_store(request.app.state)
         config = request.app.state.config
         runtime = getattr(request.app.state, "account_runtime", None)
 
@@ -254,7 +324,7 @@ def build_router() -> APIRouter:
         if cursor is None and last_event_id is not None and last_event_id.strip().isdigit():
             cursor = int(last_event_id.strip())
         if cursor is None and consumer_id is not None:
-            consumer = store.get_consumer(consumer_id)
+            consumer = await asyncio.to_thread(store.get_consumer, consumer_id)
             cursor = consumer["last_event_id"] if consumer is not None else 0
         if cursor is None:
             cursor = 0
@@ -289,70 +359,158 @@ def build_router() -> APIRouter:
         except ValueError as exc:
             bus.unsubscribe(queue)
             raise HTTPException(400, detail={"error": "invalid_request", "message": str(exc)}) from exc
-        except Exception:
+        except BaseException:
             bus.unsubscribe(queue)
             raise
+
+        def _drain_queue() -> None:
+            while True:
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+        async def _replay_from_store(
+            after_id: int,
+            *,
+            first_page: dict[str, Any] | None = None,
+        ) -> AsyncIterator[dict[str, Any]]:
+            replay_after = after_id
+            page = first_page
+            while True:
+                if page is None:
+                    if await request.is_disconnected():
+                        return
+                    page = await read_authorized_events(
+                        store,
+                        config,
+                        runtime,
+                        after=replay_after,
+                        limit=page_limit,
+                        account_id=account_id,
+                        chat_id=chat_id,
+                        topic_id=topic_id,
+                        folder=folder,
+                        kinds=kinds,
+                        include_duplicates=include_duplicates,
+                    )
+                page_events = page["events"]
+                for ev in page_events:
+                    yield ev
+                next_after = int(page["next_cursor"])
+                if len(page_events) < page_limit or next_after <= replay_after:
+                    break
+                if await request.is_disconnected():
+                    return
+                replay_after = next_after
+                page = None
 
         async def event_generator() -> AsyncIterator[str]:
             sent = 0
             last_sent_id = cursor
-            replay_after = cursor
-            page = initial
+            last_output_at = time.monotonic()
             try:
-                while True:
-                    page_events = page["events"]
-                    for ev in page_events:
+                try:
+                    async for ev in _replay_from_store(cursor, first_page=initial):
                         ev_id = int(ev["id"])
                         if ev_id <= last_sent_id:
                             continue
                         yield _format_sse_event(ev)
                         last_sent_id = ev_id
+                        last_output_at = time.monotonic()
                         sent += 1
                         if max_events is not None and sent >= max_events:
                             return
-                    next_after = int(page["next_cursor"])
-                    if len(page_events) < page_limit or next_after <= replay_after:
-                        break
-                    if await request.is_disconnected():
-                        return
-                    replay_after = next_after
-                    try:
-                        page = await read_authorized_events(
-                            store,
-                            config,
-                            runtime,
-                            after=replay_after,
-                            limit=page_limit,
-                            account_id=account_id,
-                            chat_id=chat_id,
-                            topic_id=topic_id,
-                            folder=folder,
-                            kinds=kinds,
-                            include_duplicates=include_duplicates,
-                        )
-                    except WatcherAccessUnavailable:
-                        yield (
-                            "event: error\n"
-                            'data: {"error": "watcher_access_unavailable"}\n\n'
-                        )
-                        return
+
+                    while bus.consume_overflow(queue):
+                        _drain_queue()
+                        async for ev in _replay_from_store(last_sent_id):
+                            ev_id = int(ev["id"])
+                            if ev_id <= last_sent_id:
+                                continue
+                            yield _format_sse_event(ev)
+                            last_sent_id = ev_id
+                            last_output_at = time.monotonic()
+                            sent += 1
+                            if max_events is not None and sent >= max_events:
+                                return
+                except WatcherAccessUnavailable:
+                    yield (
+                        "event: error\n"
+                        'data: {"error": "watcher_access_unavailable"}\n\n'
+                    )
+                    return
 
                 while True:
                     if await request.is_disconnected():
                         return
+                    local_watcher_active = bool(
+                        watcher_obj is not None and getattr(watcher_obj, "is_running", False)
+                    )
+                    remaining = max(0.0, heartbeat_seconds - (time.monotonic() - last_output_at))
+                    wait_timeout = remaining if local_watcher_active else min(remaining, 1.0)
                     try:
-                        live_event = await asyncio.wait_for(
-                            queue.get(), timeout=heartbeat_seconds
-                        )
+                        live_event = await asyncio.wait_for(queue.get(), timeout=wait_timeout)
                     except TimeoutError:
-                        yield ": heartbeat\n\n"
+                        if not local_watcher_active:
+                            try:
+                                async for ev in _replay_from_store(last_sent_id):
+                                    ev_id = int(ev["id"])
+                                    if ev_id <= last_sent_id:
+                                        continue
+                                    yield _format_sse_event(ev)
+                                    last_sent_id = ev_id
+                                    last_output_at = time.monotonic()
+                                    sent += 1
+                                    if max_events is not None and sent >= max_events:
+                                        return
+                            except WatcherAccessUnavailable:
+                                yield (
+                                    "event: error\n"
+                                    'data: {"error": "watcher_access_unavailable"}\n\n'
+                                )
+                                return
+                        if time.monotonic() - last_output_at >= heartbeat_seconds:
+                            yield ": heartbeat\n\n"
+                            last_output_at = time.monotonic()
+                        continue
+
+                    if bus.consume_overflow(queue):
+                        _drain_queue()
+                        try:
+                            while True:
+                                async for ev in _replay_from_store(last_sent_id):
+                                    ev_id = int(ev["id"])
+                                    if ev_id <= last_sent_id:
+                                        continue
+                                    yield _format_sse_event(ev)
+                                    last_sent_id = ev_id
+                                    last_output_at = time.monotonic()
+                                    sent += 1
+                                    if max_events is not None and sent >= max_events:
+                                        return
+                                if not bus.consume_overflow(queue):
+                                    break
+                                _drain_queue()
+                        except WatcherAccessUnavailable:
+                            yield (
+                                "event: error\n"
+                                'data: {"error": "watcher_access_unavailable"}\n\n'
+                            )
+                            return
                         continue
 
                     ev_id = int(live_event.get("id", 0))
                     if ev_id <= last_sent_id:
                         continue
                     folder_chat_ids = (
-                        _resolve_folder_chat_ids(store, config, folder, account_id=account_id)
+                        await asyncio.to_thread(
+                            _resolve_folder_chat_ids,
+                            store,
+                            config,
+                            folder,
+                            account_id=account_id,
+                        )
                         if folder is not None
                         else None
                     )
@@ -380,14 +538,17 @@ def build_router() -> APIRouter:
                         continue
                     yield _format_sse_event(live_event)
                     last_sent_id = ev_id
+                    last_output_at = time.monotonic()
                     sent += 1
                     if max_events is not None and sent >= max_events:
                         return
             finally:
                 bus.unsubscribe(queue)
 
+        gen = event_generator()
+        weakref.finalize(gen, bus.unsubscribe, queue)
         return StreamingResponse(
-            event_generator(),
+            gen,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from filelock import Timeout as FileLockTimeout
 from starlette.responses import JSONResponse
 
 from telegram_assistant import __version__
@@ -957,7 +958,14 @@ def create_app(
                 async with AsyncExitStack() as stack:
                     if resource_lifespan is not None:
                         await stack.enter_async_context(resource_lifespan(app))
-                    await app.state.watcher.start()
+                    try:
+                        await app.state.watcher.start()
+                    except FileLockTimeout:
+                        _log.warning(
+                            "watcher_owned_by_another_process",
+                            role=app.state.config.watcher.role,
+                            database_path=str(app.state.watcher.database_path),
+                        )
                     yield
             finally:
                 try:
@@ -1158,6 +1166,7 @@ def create_app(
         from telegram_assistant.http_api.accounts import AccountDispatchMiddleware, AccountRuntime
         app.state.account_runtime = AccountRuntime(config, database_path=database_path, legacy_app=app)
         app.state.watcher = WatcherSupervisor(config, app.state.account_runtime, database_path or default_database_path(config))
+        app.state.watcher_store = None
         app.include_router(build_watcher_router())
         app.add_middleware(AccountDispatchMiddleware, parent=app)
 

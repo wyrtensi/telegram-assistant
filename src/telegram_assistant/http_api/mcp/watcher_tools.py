@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 
@@ -9,7 +10,10 @@ from fastapi import HTTPException
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from telegram_assistant.health import default_database_path
+from telegram_assistant.http_api.watcher import (
+    aget_shared_watcher_store,
+    get_shared_watcher_store,
+)
 from telegram_assistant.watcher import (
     WatcherAccessUnavailable,
     WatcherStore,
@@ -27,15 +31,7 @@ WRITE_LOCAL = ToolAnnotations(
 
 
 def _store_from_state(state: Any) -> WatcherStore:
-    config = state.config
-    path = getattr(state, "database_path", None) or default_database_path(config)
-    watcher_cfg = config.watcher
-    return WatcherStore(
-        path,
-        retain=watcher_cfg.retain_event_count,
-        retain_days=getattr(watcher_cfg, "retain_days", 30),
-        enable_fts=getattr(watcher_cfg, "enable_fts", False),
-    )
+    return get_shared_watcher_store(state)
 
 
 def register_watcher_mcp_tools(
@@ -56,7 +52,8 @@ def register_watcher_mcp_tools(
         """Read persisted watcher status and health state from the local SQLite journal."""
         try:
             state = provider()
-            result = _store_from_state(state).status()
+            store = await aget_shared_watcher_store(state)
+            result = await asyncio.to_thread(store.status)
             if account_id is not None:
                 result["watchers"] = [
                     item
@@ -89,7 +86,7 @@ def register_watcher_mcp_tools(
         """Read access-filtered watcher events by cursor, consumer_id, chat, topic, folder, kinds, time range, or FTS query."""
         try:
             state = provider()
-            store = _store_from_state(state)
+            store = await aget_shared_watcher_store(state)
             runtime = getattr(state, "account_runtime", None)
             return await read_authorized_events(
                 store,
@@ -132,7 +129,9 @@ def register_watcher_mcp_tools(
         """Acknowledge a named watcher consumer cursor up to ``last_event_id`` in SQLite."""
         try:
             state = provider()
-            return _store_from_state(state).ack_consumer(
+            store = await aget_shared_watcher_store(state)
+            return await asyncio.to_thread(
+                store.ack_consumer,
                 consumer_id,
                 last_event_id,
                 filters=filters,

@@ -8,11 +8,13 @@ import hmac
 import json
 import random
 import sqlite3
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -60,6 +62,14 @@ _WEBHOOK_BACKOFF_SECONDS = (2.0, 10.0, 30.0, 120.0, 600.0)
 _DEFAULT_DEDUP_WINDOW_SECONDS = 60.0
 _DEFAULT_MSG_INDEX_LIMIT = 50_000
 _DEFAULT_PRUNE_INTERVAL_SECONDS = 300.0
+_MESSAGE_UPDATE_TYPES = frozenset(
+    {
+        "UpdateNewMessage",
+        "UpdateNewChannelMessage",
+        "UpdateEditMessage",
+        "UpdateEditChannelMessage",
+    }
+)
 
 _LOGIN_NOTICE_MARKERS = ("login", "code", "sign in", "код", "вход", "авториз")
 _RESTRICTION_NOTICE_MARKERS = (
@@ -269,19 +279,37 @@ def _extract_filter_title(dialog_filter: Any) -> str:
     return str(text if text is not None else raw)
 
 
-def _extract_filter_chat_ids(dialog_filter: Any) -> set[int]:
+def _extract_filter_chat_ids(
+    dialog_filter: Any,
+    *,
+    self_user_id: int | None = None,
+) -> tuple[set[int], bool]:
+    """Return ``(chat_ids, has_unresolved_self)`` for a TL DialogFilter."""
+    has_unresolved_self = False
     included: set[int] = set()
     for field in ("include_peers", "pinned_peers"):
         for peer in getattr(dialog_filter, field, None) or ():
+            if type(peer).__name__ == "InputPeerSelf":
+                if self_user_id is not None:
+                    included.add(_canonical_chat_id(int(self_user_id)))
+                else:
+                    has_unresolved_self = True
+                continue
             cid = _extract_peer_chat_id(peer)
             if cid is not None:
                 included.add(_canonical_chat_id(cid))
     excluded: set[int] = set()
     for peer in getattr(dialog_filter, "exclude_peers", None) or ():
+        if type(peer).__name__ == "InputPeerSelf":
+            if self_user_id is not None:
+                excluded.add(_canonical_chat_id(int(self_user_id)))
+            else:
+                has_unresolved_self = True
+            continue
         cid = _extract_peer_chat_id(peer)
         if cid is not None:
             excluded.add(_canonical_chat_id(cid))
-    return included - excluded
+    return included - excluded, has_unresolved_self
 
 
 def _iso_now() -> str:
@@ -398,6 +426,21 @@ def compute_canonical_key(
     ).hexdigest()
 
 
+def _uses_windowed_dedup(kind: str, payload: dict[str, Any]) -> bool:
+    """Return True for non-deterministic/stateful kinds that require a time-windowed dedup cutoff."""
+    canonical_kind = _LEGACY_KIND_TO_CANONICAL.get(kind, kind)
+    if canonical_kind in {
+        "participant.updated",
+        "join_request.pending",
+        "message.reactions",
+        "message.pinned",
+    }:
+        return True
+    if canonical_kind == "message.edited":
+        return not (payload.get("edit_date") or payload.get("date"))
+    return False
+
+
 def compute_webhook_signature(secret: str, timestamp: str, body: bytes | str) -> str:
     """Return ``sha256=<hex>`` HMAC signature over ``<timestamp>.<body>``."""
     raw_body = body.encode("utf-8") if isinstance(body, str) else body
@@ -415,6 +458,7 @@ class WatcherEventBus:
     def __init__(self, *, max_queue_size: int = 256) -> None:
         self._max_queue_size = max_queue_size
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._overflowed: set[asyncio.Queue[dict[str, Any]]] = set()
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._max_queue_size)
@@ -423,10 +467,18 @@ class WatcherEventBus:
 
     def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
         self._subscribers.discard(queue)
+        self._overflowed.discard(queue)
+
+    def consume_overflow(self, queue: asyncio.Queue[dict[str, Any]]) -> bool:
+        if queue in self._overflowed:
+            self._overflowed.discard(queue)
+            return True
+        return False
 
     def publish(self, event: dict[str, Any]) -> None:
         for queue in list(self._subscribers):
             if queue.full():
+                self._overflowed.add(queue)
                 try:
                     queue.get_nowait()
                 except asyncio.QueueEmpty:
@@ -434,7 +486,7 @@ class WatcherEventBus:
             try:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
-                pass
+                self._overflowed.add(queue)
 
 
 _SHARED_BUSES: dict[str, WatcherEventBus] = {}
@@ -518,6 +570,10 @@ class WatcherStore:
         self._inserts_since_prune = 0
         self._msg_index_inserts = 0
         self._chat_id_notnull = False
+        self._write_lock = threading.RLock()
+        self._folder_cache_lock = threading.RLock()
+        self._folder_caches: dict[str, FolderMembershipCache] = {}
+        self._fts_marked_stale = False
         bootstrap(self.path)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -643,10 +699,58 @@ class WatcherStore:
             )
 
             if self.enable_fts:
+                had_fts = self._has_fts_table(db)
                 db.execute(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS watcher_events_fts USING fts5(text, tokenize='unicode61')"
                 )
+                state_row = db.execute(
+                    "SELECT value FROM schema_meta WHERE key='watcher_fts_state'"
+                ).fetchone()
+                fts_state = str(state_row[0]) if state_row is not None else None
+                if not had_fts or fts_state != "synced":
+                    self._rebuild_fts_in_tx(db)
+                    db.execute(
+                        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('watcher_fts_state', 'synced')"
+                    )
             db.execute("COMMIT")
+
+    def folder_cache(self, account_id: str) -> FolderMembershipCache:
+        with self._folder_cache_lock:
+            cache = self._folder_caches.get(account_id)
+            if cache is None:
+                cache = FolderMembershipCache(self.path, account_id=account_id)
+                self._folder_caches[account_id] = cache
+            return cache
+
+    def _rebuild_fts_in_tx(self, db: sqlite3.Connection) -> None:
+        db.execute("DELETE FROM watcher_events_fts")
+        rows = db.execute(
+            """
+            SELECT id, chat_id, payload
+            FROM watcher_events
+            WHERE COALESCE(is_duplicate, 0)=0
+            ORDER BY id ASC
+            """
+        ).fetchall()
+        to_insert: list[tuple[int, str]] = []
+        for row in rows:
+            cid = row["chat_id"]
+            if cid in SERVICE_NOTICE_CHAT_IDS:
+                continue
+            try:
+                payload_obj = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload_obj, dict) or payload_obj.get("service_notice"):
+                continue
+            text_val = payload_obj.get("text")
+            if isinstance(text_val, str) and text_val.strip():
+                to_insert.append((int(row["id"]), text_val))
+        if to_insert:
+            db.executemany(
+                "INSERT OR REPLACE INTO watcher_events_fts(rowid, text) VALUES(?, ?)",
+                to_insert,
+            )
 
     def _connection(self):
         return closing(connect(self.path))
@@ -706,22 +810,32 @@ class WatcherStore:
 
         is_duplicate = False
         new_primary_event: dict[str, Any] | None = None
-        should_prune = False
 
-        with self._connection() as db:
+        with self._write_lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                # Cross-account deduplication within dedup_window_seconds for matching canonical_key.
-                cutoff_iso = (now_dt - timedelta(seconds=self.dedup_window_seconds)).isoformat()
-                primary = db.execute(
-                    """
-                    SELECT id, account_id, seen_by_accounts
-                    FROM watcher_events
-                    WHERE canonical_key=? AND COALESCE(is_duplicate, 0)=0 AND received_at>=?
-                    ORDER BY id ASC LIMIT 1
-                    """,
-                    (c_key, cutoff_iso),
-                ).fetchone()
+                # Cross-account deduplication: windowed only for non-deterministic kinds.
+                if _uses_windowed_dedup(kind, payload):
+                    cutoff_iso = (now_dt - timedelta(seconds=self.dedup_window_seconds)).isoformat()
+                    primary = db.execute(
+                        """
+                        SELECT id, account_id, seen_by_accounts
+                        FROM watcher_events
+                        WHERE canonical_key=? AND COALESCE(is_duplicate, 0)=0 AND received_at>=?
+                        ORDER BY id ASC LIMIT 1
+                        """,
+                        (c_key, cutoff_iso),
+                    ).fetchone()
+                else:
+                    primary = db.execute(
+                        """
+                        SELECT id, account_id, seen_by_accounts
+                        FROM watcher_events
+                        WHERE canonical_key=? AND COALESCE(is_duplicate, 0)=0
+                        ORDER BY id ASC LIMIT 1
+                        """,
+                        (c_key,),
+                    ).fetchone()
 
                 if primary is not None and primary["account_id"] != account_id:
                     is_duplicate = True
@@ -778,18 +892,23 @@ class WatcherStore:
 
                 if not is_duplicate:
                     text_val = payload.get("text")
-                    if (
-                        self.enable_fts
-                        and isinstance(text_val, str)
-                        and text_val.strip()
-                        and chat_id not in SERVICE_NOTICE_CHAT_IDS
-                        and not payload.get("service_notice")
-                        and self._has_fts_table(db)
-                    ):
+                    if self.enable_fts:
+                        if (
+                            isinstance(text_val, str)
+                            and text_val.strip()
+                            and chat_id not in SERVICE_NOTICE_CHAT_IDS
+                            and not payload.get("service_notice")
+                            and self._has_fts_table(db)
+                        ):
+                            db.execute(
+                                "INSERT OR REPLACE INTO watcher_events_fts(rowid, text) VALUES(?, ?)",
+                                (event_id, text_val),
+                            )
+                    elif not self._fts_marked_stale and self._has_fts_table(db):
                         db.execute(
-                            "INSERT OR REPLACE INTO watcher_events_fts(rowid, text) VALUES(?, ?)",
-                            (event_id, text_val),
+                            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('watcher_fts_state', 'stale')"
                         )
+                        self._fts_marked_stale = True
 
                     new_primary_event = {
                         "id": event_id,
@@ -845,15 +964,11 @@ class WatcherStore:
                 if self._inserts_since_prune >= self.retention_batch_size:
                     self._prune_in_tx(db)
                     self._inserts_since_prune = 0
-                else:
-                    should_prune = False
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
 
-        if should_prune:
-            self.prune()
         return event_id, is_duplicate, new_primary_event
 
     def append(
@@ -898,6 +1013,7 @@ class WatcherStore:
         ).fetchall()
         deleted_ids.extend(int(r[0]) for r in over_count)
 
+        cutoff: str | None = None
         if self.retain_days and self.retain_days > 0:
             cutoff = (datetime.now(UTC) - timedelta(days=self.retain_days)).isoformat()
             over_age = db.execute(
@@ -907,23 +1023,64 @@ class WatcherStore:
             deleted_ids.extend(int(r[0]) for r in over_age)
 
         unique_ids = sorted(set(deleted_ids))
-        if not unique_ids:
-            return 0
-        has_fts = self._has_fts_table(db)
         chunk_size = 500
-        for start in range(0, len(unique_ids), chunk_size):
-            chunk = unique_ids[start : start + chunk_size]
-            placeholders = ",".join("?" for _ in chunk)
-            db.execute(f"DELETE FROM watcher_events WHERE id IN ({placeholders})", chunk)
-            if has_fts:
+        if unique_ids:
+            has_fts = self._has_fts_table(db)
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                db.execute(f"DELETE FROM watcher_events WHERE id IN ({placeholders})", chunk)
+                if has_fts:
+                    db.execute(
+                        f"DELETE FROM watcher_events_fts WHERE rowid IN ({placeholders})", chunk
+                    )
                 db.execute(
-                    f"DELETE FROM watcher_events_fts WHERE rowid IN ({placeholders})", chunk
+                    f"""
+                    DELETE FROM watcher_webhook_deliveries
+                    WHERE status IN ('delivered', 'dead_letter')
+                      AND event_id IN ({placeholders})
+                    """,
+                    chunk,
                 )
+
+        if cutoff is not None:
+            db.execute(
+                """
+                DELETE FROM watcher_webhook_deliveries
+                WHERE status IN ('delivered', 'dead_letter')
+                  AND updated_at < ?
+                """,
+                (cutoff,),
+            )
+
+        over_delivery_rows = db.execute(
+            """
+            SELECT id FROM watcher_webhook_deliveries
+            WHERE status IN ('delivered', 'dead_letter')
+            ORDER BY id DESC
+            LIMIT -1 OFFSET ?
+            """,
+            (self.retain,),
+        ).fetchall()
+        if over_delivery_rows:
+            over_delivery_ids = [int(r[0]) for r in over_delivery_rows]
+            for start in range(0, len(over_delivery_ids), chunk_size):
+                chunk = over_delivery_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                db.execute(
+                    f"""
+                    DELETE FROM watcher_webhook_deliveries
+                    WHERE status IN ('delivered', 'dead_letter')
+                      AND id IN ({placeholders})
+                    """,
+                    chunk,
+                )
+
         return len(unique_ids)
 
     def prune(self) -> int:
         """Apply count and age retention in a single batch transaction."""
-        with self._connection() as db:
+        with self._write_lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 removed = self._prune_in_tx(db)
@@ -941,7 +1098,7 @@ class WatcherStore:
         topic_id: int | None = None,
     ) -> None:
         now = time.time()
-        with self._connection() as db:
+        with self._write_lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 db.execute(
@@ -1034,7 +1191,7 @@ class WatcherStore:
             raise ValueError("last_event_id must be nonnegative")
         now_iso = _iso_now()
         filters_json = json.dumps(filters, sort_keys=True, ensure_ascii=False) if filters is not None else None
-        with self._connection() as db:
+        with self._write_lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 existing = db.execute(
@@ -1093,7 +1250,7 @@ class WatcherStore:
     def replay_webhook_delivery(self, delivery_id: int) -> dict[str, Any] | None:
         now = time.time()
         now_iso = _iso_now()
-        with self._connection() as db:
+        with self._write_lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 row = db.execute(
@@ -1216,7 +1373,7 @@ class WatcherStore:
         with self._connection() as db:
             if q is not None and q.strip():
                 term = q.strip()
-                if self._has_fts_table(db):
+                if self.enable_fts and self._has_fts_table(db):
                     match_term = term
                     try:
                         db.execute(
@@ -1282,7 +1439,7 @@ class WatcherStore:
         last_rx_at: str | None = None,
         mode: str = "failover",
     ) -> None:
-        with self._connection() as db:
+        with self._write_lock, self._connection() as db:
             db.execute(
                 """
                 INSERT OR REPLACE INTO watcher_status(
@@ -1331,63 +1488,86 @@ class WatcherWebhookDispatcher:
         self._http_client = http_client
         self._poll_interval = poll_interval_seconds
         self._stop = asyncio.Event()
-        self._task: asyncio.Task[None] | None = None
+        self._tasks: dict[str, asyncio.Task[None]] = {}
 
     def start(self) -> None:
-        if not self._webhooks_by_id or self._task is not None:
+        if not self._webhooks_by_id or self._tasks:
             return
         self._stop.clear()
-        self._task = asyncio.create_task(self._run(), name="watcher-webhook-dispatcher")
+        for wh_id in self._webhooks_by_id:
+            self._tasks[wh_id] = asyncio.create_task(
+                self._run_webhook(wh_id),
+                name=f"watcher-webhook-dispatcher-{wh_id}",
+            )
 
     async def stop(self) -> None:
         self._stop.set()
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
 
-    async def _run(self) -> None:
+    async def _run_webhook(self, webhook_id: str) -> None:
         while not self._stop.is_set():
             try:
-                processed = await self.dispatch_once()
+                processed = await self.dispatch_once(webhook_id=webhook_id, now=None)
                 if processed > 0:
                     continue
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("watcher_webhook_dispatch_error", error_type=type(exc).__name__)
+                logger.warning(
+                    "watcher_webhook_dispatch_error",
+                    webhook_id=webhook_id,
+                    error_type=type(exc).__name__,
+                )
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self._poll_interval)
             except TimeoutError:
                 pass
 
-    async def dispatch_once(self, *, now: float | None = None) -> int:
-        if not self._webhooks_by_id:
-            return 0
-        current = float(now) if now is not None else time.time()
-        now_iso = _iso_now()
-        max_timeout = max(
-            float(getattr(wh, "timeout_seconds", 10.0)) for wh in self._webhooks_by_id.values()
-        )
-        stale_cutoff = (datetime.now(UTC) - timedelta(seconds=max_timeout + 60.0)).isoformat()
+    def _claim_due_deliveries(
+        self,
+        *,
+        webhook_id: str | None,
+        current: float,
+        now_iso: str,
+        stale_cutoff: str,
+    ) -> list[dict[str, Any]]:
+        if webhook_id is not None:
+            wh = self._webhooks_by_id.get(webhook_id)
+            targets = [(webhook_id, wh)] if wh is not None else []
+        else:
+            targets = list(self._webhooks_by_id.items())
+        if not targets:
+            return []
 
         claimed_rows: list[dict[str, Any]] = []
-        with self.store._connection() as db:
+        with self.store._write_lock, self.store._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 # Recover abandoned in_flight rows left by crashed processes.
-                db.execute(
-                    """
-                    UPDATE watcher_webhook_deliveries
-                    SET status='retry', next_attempt_at=?, updated_at=?
-                    WHERE status='in_flight' AND updated_at<=?
-                    """,
-                    (current, now_iso, stale_cutoff),
-                )
-                for wh_id, wh in self._webhooks_by_id.items():
+                if webhook_id is not None:
+                    db.execute(
+                        """
+                        UPDATE watcher_webhook_deliveries
+                        SET status='retry', next_attempt_at=?, updated_at=?
+                        WHERE webhook_id=? AND status='in_flight' AND updated_at<=?
+                        """,
+                        (current, now_iso, webhook_id, stale_cutoff),
+                    )
+                else:
+                    db.execute(
+                        """
+                        UPDATE watcher_webhook_deliveries
+                        SET status='retry', next_attempt_at=?, updated_at=?
+                        WHERE status='in_flight' AND updated_at<=?
+                        """,
+                        (current, now_iso, stale_cutoff),
+                    )
+                for wh_id, wh in targets:
                     batch_size = max(1, int(getattr(wh, "batch_size", 20)))
                     rows = db.execute(
                         """
@@ -1401,57 +1581,167 @@ class WatcherWebhookDispatcher:
                     claimed_rows.extend(dict(row) for row in rows)
                 if claimed_rows:
                     ids = [int(r["id"]) for r in claimed_rows]
-                    ph = ",".join("?" for _ in ids)
+                    for start in range(0, len(ids), 500):
+                        chunk = ids[start : start + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        db.execute(
+                            f"""
+                            UPDATE watcher_webhook_deliveries
+                            SET status='in_flight', updated_at=?
+                            WHERE id IN ({ph})
+                            """,
+                            (now_iso, *chunk),
+                        )
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return claimed_rows
+
+    def _reset_in_flight(self, delivery_ids: list[int], next_attempt_at: float) -> None:
+        if not delivery_ids:
+            return
+        reset_ts = _iso_now()
+        with self.store._write_lock, self.store._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                for start in range(0, len(delivery_ids), 500):
+                    chunk = delivery_ids[start : start + 500]
+                    ph = ",".join("?" for _ in chunk)
                     db.execute(
                         f"""
                         UPDATE watcher_webhook_deliveries
-                        SET status='in_flight', updated_at=?
-                        WHERE id IN ({ph})
+                        SET status='retry', next_attempt_at=?, updated_at=?
+                        WHERE id IN ({ph}) AND status='in_flight'
                         """,
-                        (now_iso, *ids),
+                        (next_attempt_at, reset_ts, *chunk),
                     )
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
 
+    def _finalize_delivery(
+        self,
+        *,
+        delivery_id: int,
+        new_status: str,
+        target_url: str,
+        attempts: int,
+        max_retries: int,
+        next_at: float,
+        status_code: int | None,
+        error_text: str | None,
+        now_iso: str,
+    ) -> None:
+        with self.store._write_lock, self.store._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute(
+                    """
+                    UPDATE watcher_webhook_deliveries
+                    SET status=?, url=?, attempts=?, max_retries=?, next_attempt_at=?,
+                        last_status_code=?, last_error=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        new_status,
+                        target_url,
+                        attempts,
+                        max_retries,
+                        next_at,
+                        status_code,
+                        error_text,
+                        now_iso,
+                        delivery_id,
+                    ),
+                )
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    async def dispatch_once(
+        self,
+        *,
+        now: float | None = None,
+        webhook_id: str | None = None,
+    ) -> int:
+        if not self._webhooks_by_id:
+            return 0
+        if webhook_id is not None:
+            wh_target = self._webhooks_by_id.get(webhook_id)
+            if wh_target is None:
+                return 0
+            max_timeout = float(getattr(wh_target, "timeout_seconds", 10.0))
+        else:
+            max_timeout = max(
+                float(getattr(wh, "timeout_seconds", 10.0)) for wh in self._webhooks_by_id.values()
+            )
+        current = float(now) if now is not None else time.time()
+        now_iso = _iso_now()
+        stale_cutoff = (datetime.now(UTC) - timedelta(seconds=max_timeout + 60.0)).isoformat()
+
+        claimed_rows = await asyncio.to_thread(
+            self._claim_due_deliveries,
+            webhook_id=webhook_id,
+            current=current,
+            now_iso=now_iso,
+            stale_cutoff=stale_cutoff,
+        )
         if not claimed_rows:
             return 0
-        processed = 0
-        for idx, delivery in enumerate(claimed_rows):
-            wh = self._webhooks_by_id.get(delivery["webhook_id"])
-            if wh is None:
-                continue
-            try:
-                await self._deliver_one(delivery, wh, now=current)
-            except BaseException:
-                remaining_ids = [int(row["id"]) for row in claimed_rows[idx:]]
-                if remaining_ids:
-                    reset_ts = _iso_now()
-                    with self.store._connection() as db:
-                        db.execute("BEGIN IMMEDIATE")
-                        try:
-                            for start in range(0, len(remaining_ids), 500):
-                                chunk = remaining_ids[start : start + 500]
-                                ph = ",".join("?" for _ in chunk)
-                                db.execute(
-                                    f"""
-                                    UPDATE watcher_webhook_deliveries
-                                    SET status='retry', next_attempt_at=?, updated_at=?
-                                    WHERE id IN ({ph}) AND status='in_flight'
-                                    """,
-                                    (current, reset_ts, *chunk),
-                                )
-                            db.execute("COMMIT")
-                        except BaseException:
-                            db.execute("ROLLBACK")
-                            raise
-                raise
-            processed += 1
-        return processed
 
-    async def _deliver_one(self, delivery: dict[str, Any], webhook: Any, *, now: float) -> None:
-        timestamp = str(int(now))
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in claimed_rows:
+            grouped.setdefault(str(row["webhook_id"]), []).append(row)
+
+        async def _run_group(wh_id: str, rows: list[dict[str, Any]]) -> int:
+            wh = self._webhooks_by_id.get(wh_id)
+            if wh is None:
+                return 0
+            done = 0
+            for idx, delivery in enumerate(rows):
+                try:
+                    await self._deliver_one(delivery, wh, now=now)
+                except BaseException:
+                    remaining_ids = [int(row["id"]) for row in rows[idx:]]
+                    if remaining_ids:
+                        reset_at = float(now) if now is not None else time.time()
+                        await asyncio.to_thread(
+                            self._reset_in_flight, remaining_ids, reset_at
+                        )
+                    raise
+                done += 1
+            return done
+
+        if len(grouped) == 1:
+            only_wh_id, only_rows = next(iter(grouped.items()))
+            return await _run_group(only_wh_id, only_rows)
+
+        tasks = [
+            asyncio.create_task(_run_group(wh_id, rows))
+            for wh_id, rows in grouped.items()
+        ]
+        try:
+            counts = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return sum(counts)
+
+    async def _deliver_one(
+        self,
+        delivery: dict[str, Any],
+        webhook: Any,
+        *,
+        now: float | None = None,
+    ) -> None:
+        sign_now = float(now) if now is not None else time.time()
+        timestamp = str(int(sign_now))
         body_text = str(delivery["payload_json"])
         body_bytes = body_text.encode("utf-8")
         headers = {
@@ -1491,42 +1781,33 @@ class WatcherWebhookDispatcher:
         except Exception as exc:
             error_text = f"{type(exc).__name__}: {exc}"
 
+        done_now = float(now) if now is not None else time.time()
         attempts = int(delivery["attempts"]) + 1
         max_retries = int(getattr(webhook, "max_retries", delivery["max_retries"]))
         now_iso = _iso_now()
         if succeeded:
             new_status = "delivered"
-            next_at = now
+            next_at = done_now
         elif attempts > max_retries:
             new_status = "dead_letter"
-            next_at = now
+            next_at = done_now
         else:
             new_status = "retry"
             backoff = _WEBHOOK_BACKOFF_SECONDS[min(attempts - 1, len(_WEBHOOK_BACKOFF_SECONDS) - 1)]
-            next_at = now + backoff
+            next_at = done_now + backoff
 
-        with self.store._connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                """
-                UPDATE watcher_webhook_deliveries
-                SET status=?, url=?, attempts=?, max_retries=?, next_attempt_at=?,
-                    last_status_code=?, last_error=?, updated_at=?
-                WHERE id=?
-                """,
-                (
-                    new_status,
-                    target_url,
-                    attempts,
-                    max_retries,
-                    next_at,
-                    status_code,
-                    error_text,
-                    now_iso,
-                    delivery["id"],
-                ),
-            )
-            db.execute("COMMIT")
+        await asyncio.to_thread(
+            self._finalize_delivery,
+            delivery_id=int(delivery["id"]),
+            new_status=new_status,
+            target_url=target_url,
+            attempts=attempts,
+            max_retries=max_retries,
+            next_at=next_at,
+            status_code=status_code,
+            error_text=error_text,
+            now_iso=now_iso,
+        )
 
 
 class _LocalNumericEntityResolver:
@@ -1615,6 +1896,12 @@ def _extract_raw_events(
     if cls_name == "UpdateDialogFilter":
         side_effects.append(("dialog_filter", update))
         flt = getattr(update, "filter", None)
+        chat_count = 0
+        if flt is not None:
+            filter_chat_ids, _has_unresolved_self = _extract_filter_chat_ids(
+                flt, self_user_id=self_user_id
+            )
+            chat_count = len(filter_chat_ids)
         extracted.append(
             {
                 "chat_id": 0,
@@ -1625,7 +1912,7 @@ def _extract_raw_events(
                     "folder_id": getattr(update, "id", None),
                     "deleted": flt is None,
                     "title": _extract_filter_title(flt) if flt is not None else None,
-                    "chat_count": len(_extract_filter_chat_ids(flt)) if flt is not None else 0,
+                    "chat_count": chat_count,
                 },
                 "skip_chat_auth": True,
             }
@@ -1736,13 +2023,10 @@ def _extract_raw_events(
             )
         return extracted, side_effects
 
-    # 4. New/Edited messages (UpdateNewMessage / UpdateNewChannelMessage / UpdateEdit* / legacy event)
-    if cls_name in {
-        "UpdateNewMessage",
-        "UpdateNewChannelMessage",
-        "UpdateEditMessage",
-        "UpdateEditChannelMessage",
-    } or hasattr(update, "message"):
+    # 4. New/Edited messages (UpdateNewMessage / UpdateNewChannelMessage / UpdateEdit* / legacy SimpleNamespace)
+    if cls_name in _MESSAGE_UPDATE_TYPES or (
+        isinstance(update, SimpleNamespace) and hasattr(update, "message")
+    ):
         message = getattr(update, "message", None)
         if message is None:
             return extracted, side_effects
@@ -2201,7 +2485,10 @@ def _build_alert_emitter(config: Any) -> AlertEmitter:
 
 
 def _apply_dialog_filter_to_cache(
-    cache: FolderMembershipCache, update: Any
+    cache: FolderMembershipCache,
+    update: Any,
+    *,
+    self_user_id: int | None = None,
 ) -> None:
     """Apply an incoming ``UpdateDialogFilter`` directly to SQLite cache (0 RPC)."""
     filter_id = getattr(update, "id", None)
@@ -2221,7 +2508,12 @@ def _apply_dialog_filter_to_cache(
         mapping.pop(int(filter_id), None)
     else:
         title = _extract_filter_title(flt)
-        chat_ids = _extract_filter_chat_ids(flt)
+        chat_ids, has_unresolved_self = _extract_filter_chat_ids(
+            flt, self_user_id=self_user_id
+        )
+        if has_unresolved_self:
+            cache.clear()
+            return
         mapping[int(filter_id)] = (title, chat_ids)
     cache.save(mapping, time.time())
 
@@ -2247,6 +2539,12 @@ class WatcherSupervisor:
         self._client = None
         self._handlers: list[tuple[Any, Any]] = []
         self._account: str | None = None
+        self._failover_target: str | None = None
+        self._failover_electing: bool = False
+        self._config_stat_key: tuple[int, int, int] | None = None
+        self._config_dump: dict[str, Any] | None = (
+            config.model_dump() if hasattr(config, "model_dump") else None
+        )
         self._generation = 0
         self.store: WatcherStore | None = None
         self._lease: FileLock | None = None
@@ -2271,7 +2569,17 @@ class WatcherSupervisor:
         self._prune_task: asyncio.Task[None] | None = None
         self.event_bus: WatcherEventBus = get_event_bus(self.database_path)
 
+    @property
+    def is_running(self) -> bool:
+        if self._stop.is_set():
+            return False
+        if self._task is not None and not self._task.done():
+            return True
+        return any(not t.done() for t in self._worker_tasks.values())
+
     def _folder_cache(self, account_id: str) -> FolderMembershipCache:
+        if self.store is not None:
+            return self.store.folder_cache(account_id)
         cache = self._folder_caches.get(account_id)
         if cache is None:
             cache = FolderMembershipCache(self.database_path, account_id=account_id)
@@ -2332,7 +2640,8 @@ class WatcherSupervisor:
         settings = getattr(self.config, "watcher", None)
         if settings is None or not settings.enabled or self._task is not None or self._worker_tasks:
             return
-        self.store = WatcherStore(
+        self.store = await asyncio.to_thread(
+            WatcherStore,
             self.database_path,
             retain=settings.retain_event_count,
             retain_days=getattr(settings, "retain_days", 30),
@@ -2381,13 +2690,14 @@ class WatcherSupervisor:
                     name=f"telegram-watcher-{account_id}",
                 )
         else:
-            self._lease = FileLock(
+            lease = FileLock(
                 str(self.database_path.resolve()) + f".watcher-{settings.role}.lock",
                 timeout=0,
                 preserve_lock_file=True,
                 fallback_to_soft=False,
             )
-            self._lease.acquire()
+            lease.acquire()
+            self._lease = lease
             try:
                 for selected in self.config.roles[settings.role]:
                     try:
@@ -2396,7 +2706,11 @@ class WatcherSupervisor:
                         continue
 
                     async def before_connect(client, selected=selected):
-                        if not self._stop.is_set():
+                        if self._stop.is_set():
+                            return
+                        if selected == self._failover_target or (
+                            self._failover_electing and self._account is None
+                        ):
                             await self._attach(selected, client, recover=False)
 
                     manager.configure_watcher(before_connect)
@@ -2443,6 +2757,15 @@ class WatcherSupervisor:
     def _check_config(self) -> bool:
         if self.config_path is None:
             return True
+        try:
+            st = self.config_path.stat()
+        except OSError as exc:
+            self.runtime._restart_required = True
+            logger.error("watcher_config_unavailable", error_type=type(exc).__name__)
+            return False
+        stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if self._config_stat_key is not None and stat_key == self._config_stat_key:
+            return True
         from telegram_assistant.config import load_config
 
         try:
@@ -2451,9 +2774,12 @@ class WatcherSupervisor:
             self.runtime._restart_required = True
             logger.error("watcher_config_unavailable", error_type=type(exc).__name__)
             return False
-        if current.model_dump() != self.config.model_dump():
+        if self._config_dump is None:
+            self._config_dump = self.config.model_dump()
+        if current.model_dump() != self._config_dump:
             self.runtime.invalidate(current)
             return False
+        self._config_stat_key = stat_key
         return True
 
     async def stop(self) -> None:
@@ -2517,6 +2843,7 @@ class WatcherSupervisor:
         self._handlers.clear()
         self._client = None
         self._account = None
+        self._failover_target = None
 
     def _detach_worker(self, account_id: str) -> None:
         self._worker_generations[account_id] = self._worker_generations.get(account_id, 0) + 1
@@ -2541,6 +2868,28 @@ class WatcherSupervisor:
                 return int(last_me.id)
         except Exception:
             pass
+        return None
+
+    async def _get_quarantine(self, account_id: str) -> dict[str, Any] | None:
+        registry = getattr(self.runtime, "registry", None)
+        if registry is None:
+            return None
+        get_q = getattr(registry, "get_quarantine", None)
+        if callable(get_q):
+            return await asyncio.to_thread(
+                get_q, account_id, database_path=self.database_path
+            )
+        is_q = getattr(registry, "is_quarantined", None)
+        if callable(is_q):
+            quarantined = await asyncio.to_thread(
+                is_q, account_id, database_path=self.database_path
+            )
+            if quarantined:
+                return {
+                    "account_id": account_id,
+                    "reason": "quarantined",
+                    "until_ts": None,
+                }
         return None
 
     async def _handle_safety_incident(
@@ -2572,7 +2921,8 @@ class WatcherSupervisor:
         registry = getattr(self.runtime, "registry", None)
         if registry is not None and hasattr(registry, "record_quarantine"):
             try:
-                registry.record_quarantine(
+                await asyncio.to_thread(
+                    registry.record_quarantine,
                     account_id,
                     safety.code,
                     until_ts,
@@ -2582,14 +2932,17 @@ class WatcherSupervisor:
                 logger.warning("watcher_quarantine_record_failed", error=str(q_exc))
         else:
             try:
-                RateGateStore(self.database_path, account_id="default").record_quarantine(
-                    account_id, safety.code, until_ts
+                await asyncio.to_thread(
+                    lambda: RateGateStore(
+                        self.database_path, account_id="default"
+                    ).record_quarantine(account_id, safety.code, until_ts)
                 )
             except Exception as q_exc:
                 logger.warning("watcher_quarantine_record_failed", error=str(q_exc))
 
         if self.store is not None:
-            self.store.set_status(
+            await asyncio.to_thread(
+                self.store.set_status,
                 status_key,
                 account_id,
                 "quarantined",
@@ -2598,7 +2951,8 @@ class WatcherSupervisor:
                 last_rx_at=self._last_rx_iso.get(account_id),
                 mode=mode,
             )
-            _eid, _dup, persisted = self.store.append_event(
+            _eid, _dup, persisted = await asyncio.to_thread(
+                self.store.append_event,
                 account_id,
                 self.config.watcher.role,
                 0,
@@ -2643,15 +2997,28 @@ class WatcherSupervisor:
         client: Any,
         authorizer: Authorizer,
         side_effects: list[tuple[str, Any]],
+        *,
+        self_user_id: int | None = None,
     ) -> None:
         settings = self.config.watcher
         now = time.monotonic()
+        effective_self_id = (
+            self_user_id
+            if self_user_id is not None
+            else self._get_self_user_id(account_id, client)
+        )
         for effect_kind, data in side_effects:
             if effect_kind == "dialog_filter":
-                _apply_dialog_filter_to_cache(self._folder_cache(account_id), data)
+                await asyncio.to_thread(
+                    lambda d=data: _apply_dialog_filter_to_cache(
+                        self._folder_cache(account_id),
+                        d,
+                        self_user_id=effective_self_id,
+                    )
+                )
                 self._reset_authorizer_memberships(account_id)
             elif effect_kind == "dialog_filters_invalidate":
-                self._folder_cache(account_id).clear()
+                await asyncio.to_thread(lambda: self._folder_cache(account_id).clear())
                 self._reset_authorizer_memberships(account_id)
             elif effect_kind == "channel_gap":
                 channel_id, pts = data
@@ -2783,6 +3150,7 @@ class WatcherSupervisor:
         authorizer = self._get_authorizer(selected, effective, client)
         fp = access_fingerprint(effective.telegram.access)
         webhooks = list(getattr(self.config.watcher, "webhooks", None) or ())
+        webhooks_need_folders = any(getattr(wh, "folders", None) for wh in webhooks)
         allow_unresolved = _policy_allows_unresolved_deletes(effective.telegram.access)
 
         async def handle_raw(event: Any) -> None:
@@ -2793,18 +3161,30 @@ class WatcherSupervisor:
                 return
             self._record_rx(selected)
             assert self.store is not None
-            extracted, side_effects = _extract_raw_events(
+            self_user_id = self._get_self_user_id(selected, client)
+            extracted, side_effects = await asyncio.to_thread(
+                _extract_raw_events,
                 event,
                 account_id=selected,
                 store=self.store,
-                self_user_id=self._get_self_user_id(selected, client),
+                self_user_id=self_user_id,
                 allow_unresolved_delete=allow_unresolved,
             )
             if side_effects:
-                await self._run_tier1_side_effects(selected, client, authorizer, side_effects)
+                await self._run_tier1_side_effects(
+                    selected,
+                    client,
+                    authorizer,
+                    side_effects,
+                    self_user_id=self_user_id,
+                )
 
             folder_by_name = (
-                _folder_map_by_name(self._folder_cache(selected)) if webhooks else None
+                await asyncio.to_thread(
+                    lambda: _folder_map_by_name(self._folder_cache(selected))
+                )
+                if extracted and webhooks_need_folders
+                else None
             )
             for item in extracted:
                 chat_id = item["chat_id"]
@@ -2818,7 +3198,8 @@ class WatcherSupervisor:
                 self.runtime._check_available()
                 if not is_current():
                     return
-                _eid, is_dup, persisted = self.store.append_event(
+                _eid, is_dup, persisted = await asyncio.to_thread(
+                    self.store.append_event,
                     selected,
                     self.config.watcher.role,
                     chat_id,
@@ -2893,12 +3274,19 @@ class WatcherSupervisor:
                 return
             assert self.store is not None
             folder_by_name = (
-                _folder_map_by_name(self._folder_cache(selected)) if webhooks else None
+                await asyncio.to_thread(
+                    lambda: _folder_map_by_name(self._folder_cache(selected))
+                )
+                if ids and webhooks_need_folders
+                else None
             )
             for message_id in ids:
                 if kind == "message.new" and not _is_channel_chat_id(chat_id):
-                    self.store.index_message(selected, message_id, chat_id, topic_id)
-                _eid, is_dup, persisted = self.store.append_event(
+                    await asyncio.to_thread(
+                        self.store.index_message, selected, message_id, chat_id, topic_id
+                    )
+                _eid, is_dup, persisted = await asyncio.to_thread(
+                    self.store.append_event,
                     selected,
                     self.config.watcher.role,
                     chat_id,
@@ -2926,7 +3314,8 @@ class WatcherSupervisor:
                         selected, effective, exc, status_key=status_key, mode=mode
                     )
                     if not handled and self.store is not None:
-                        self.store.set_status(
+                        await asyncio.to_thread(
+                            self.store.set_status,
                             status_key,
                             selected,
                             "recording_error",
@@ -2960,6 +3349,7 @@ class WatcherSupervisor:
     async def _attach(self, selected: str, client: Any, *, recover: bool = True) -> None:
         self._detach()
         self._client, self._account = client, selected
+        self._failover_target = selected
         generation = self._generation
         _, effective = self.runtime.registry.resolve(selected)
         self._record_rx(selected)
@@ -3037,9 +3427,24 @@ class WatcherSupervisor:
             return ok
 
         # Legacy minimal test doubles without is_connected(): keep existing probe check.
-        from telegram_assistant.telegram_client.accounts import probe_role_manager
+        if hasattr(manager, "session_path"):
+            from telegram_assistant.telegram_client.accounts import probe_role_manager
 
-        return await probe_role_manager(manager)
+            return await probe_role_manager(manager)
+        is_auth = getattr(client, "is_user_authorized", None)
+        if callable(is_auth):
+            return bool(await is_auth())
+        return True
+
+    async def _set_status_final(self, *args: Any, **kwargs: Any) -> None:
+        if self.store is None:
+            return
+        task = asyncio.ensure_future(asyncio.to_thread(self.store.set_status, *args, **kwargs))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
 
     async def _run(self) -> None:
         settings = self.config.watcher
@@ -3062,16 +3467,23 @@ class WatcherSupervisor:
                             if client is None or not await self._check_liveness(
                                 selected, manager, client
                             ):
+                                self._detach()
                                 selected = None
                             else:
                                 client = await manager.get_client(quiet=True)
                     if selected is None:
-                        selected = await self.runtime.resolve_role(settings.role, write=False)
-                        selected_for_err = selected
-                        client = await self.runtime.get_manager(selected).get_client(quiet=True)
+                        self._failover_electing = True
+                        try:
+                            selected = await self.runtime.resolve_role(settings.role, write=False)
+                            selected_for_err = selected
+                            self._failover_target = selected
+                            client = await self.runtime.get_manager(selected).get_client(quiet=True)
+                        finally:
+                            self._failover_electing = False
                     if client is not self._client or selected != self._account:
                         await asyncio.wait_for(self._attach(selected, client), timeout=15)
-                    self.store.set_status(
+                    await asyncio.to_thread(
+                        self.store.set_status,
                         settings.role,
                         selected,
                         "running",
@@ -3097,7 +3509,8 @@ class WatcherSupervisor:
                             handled = False
                     self._detach()
                     if not handled:
-                        self.store.set_status(
+                        await asyncio.to_thread(
+                            self.store.set_status,
                             settings.role,
                             None,
                             "unavailable",
@@ -3113,32 +3526,51 @@ class WatcherSupervisor:
                     pass
         finally:
             self._detach()
-            self.store.set_status(settings.role, None, "stopped", mode="failover")
+            await self._set_status_final(settings.role, None, "stopped", mode="failover")
 
     async def _run_multi_worker(self, account_id: str) -> None:
         settings = self.config.watcher
         status_key = f"{settings.role}:{account_id}"
         assert self.store is not None
+        exited_on_quarantine = False
         try:
             while not self._stop.is_set():
                 if not self._check_config():
                     return
                 if self._health_states.get(account_id) in {"frozen", "banned", "revoked"}:
+                    exited_on_quarantine = True
                     return
                 try:
                     self.runtime._check_available()
-                    registry = getattr(self.runtime, "registry", None)
-                    if registry is not None and hasattr(registry, "is_quarantined"):
-                        if registry.is_quarantined(account_id, database_path=self.database_path):
-                            self.store.set_status(
-                                status_key,
-                                account_id,
-                                "quarantined",
-                                health_state=self._health_states.get(account_id, "degraded"),
-                                last_rx_at=self._last_rx_iso.get(account_id),
-                                mode="multi_active",
-                            )
+                    quarantine = await self._get_quarantine(account_id)
+                    if quarantine is not None:
+                        until_ts = quarantine.get("until_ts")
+                        self._detach_worker(account_id)
+                        health_state = self._health_states.get(account_id, "degraded")
+                        if health_state not in {"frozen", "banned", "revoked"}:
+                            health_state = "degraded"
+                            self._health_states[account_id] = health_state
+                        await asyncio.to_thread(
+                            self.store.set_status,
+                            status_key,
+                            account_id,
+                            "quarantined",
+                            health_state=health_state,
+                            last_rx_at=self._last_rx_iso.get(account_id),
+                            mode="multi_active",
+                        )
+                        if health_state in {"frozen", "banned", "revoked"} or until_ts is None:
+                            exited_on_quarantine = True
                             return
+                        sleep_for = min(
+                            max(float(until_ts) - time.time(), 0.01),
+                            max(float(settings.poll_interval_seconds), 60.0),
+                        )
+                        try:
+                            await asyncio.wait_for(self._stop.wait(), timeout=sleep_for)
+                        except TimeoutError:
+                            pass
+                        continue
                     manager = self.runtime.get_manager(account_id)
                     client = self._worker_clients.get(account_id)
                     if client is not None:
@@ -3150,7 +3582,10 @@ class WatcherSupervisor:
                         await asyncio.wait_for(
                             self._attach_worker(account_id, client), timeout=15
                         )
-                    self.store.set_status(
+                    if self._health_states.get(account_id) == "degraded":
+                        self._health_states[account_id] = "healthy"
+                    await asyncio.to_thread(
+                        self.store.set_status,
                         status_key,
                         account_id,
                         "running",
@@ -3175,9 +3610,17 @@ class WatcherSupervisor:
                         handled = False
                     self._detach_worker(account_id)
                     if handled:
-                        # Fatal/quarantined safety state: stop this worker cleanly (no retry hammer).
-                        return
-                    self.store.set_status(
+                        health_state = self._health_states.get(account_id, "degraded")
+                        if health_state in {"frozen", "banned", "revoked"}:
+                            exited_on_quarantine = True
+                            return
+                        quarantine = await self._get_quarantine(account_id)
+                        if quarantine is None or quarantine.get("until_ts") is None:
+                            exited_on_quarantine = True
+                            return
+                        continue
+                    await asyncio.to_thread(
+                        self.store.set_status,
                         status_key,
                         account_id,
                         "unavailable",
@@ -3199,8 +3642,11 @@ class WatcherSupervisor:
                     pass
         finally:
             self._detach_worker(account_id)
-            if self._health_states.get(account_id) not in {"frozen", "banned", "revoked"}:
-                self.store.set_status(
+            if (
+                not exited_on_quarantine
+                and self._health_states.get(account_id) not in {"frozen", "banned", "revoked"}
+            ):
+                await self._set_status_final(
                     status_key,
                     account_id,
                     "stopped",
@@ -3213,6 +3659,13 @@ class WatcherSupervisor:
 def access_fingerprint(access: Any) -> str:
     policy = access.model_dump(mode="json") if access is not None else None
     return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+
+
+def _get_store_folder_cache(store: WatcherStore, account_id: str) -> FolderMembershipCache:
+    getter = getattr(store, "folder_cache", None)
+    if callable(getter):
+        return getter(account_id)
+    return FolderMembershipCache(store.path, account_id=account_id)
 
 
 def _resolve_folder_chat_ids(
@@ -3229,7 +3682,7 @@ def _resolve_folder_chat_ids(
 
     matched: set[int] = set()
     for acc_id in account_ids:
-        cache = FolderMembershipCache(store.path, account_id=acc_id)
+        cache = _get_store_folder_cache(store, acc_id)
         by_name = _folder_map_by_name(cache)
         if folder in by_name:
             matched.update(by_name[folder])
@@ -3313,11 +3766,11 @@ async def ensure_account_read_authorizer(
         return local_authorizers[account_id]
 
     fp = access_fingerprint(access)
-    folder_cache = FolderMembershipCache(store.path, account_id=account_id)
     authorizer: Authorizer | None = None
 
     if local_only or runtime is None:
-        if _access_requires_folder_cache(access) and folder_cache.load() is None:
+        folder_cache = await asyncio.to_thread(_get_store_folder_cache, store, account_id)
+        if _access_requires_folder_cache(access) and await asyncio.to_thread(folder_cache.load) is None:
             raise WatcherAccessUnavailable(
                 f"Restricted folder access policy for account '{account_id}' cannot be verified "
                 "offline: folder membership cache is empty."
@@ -3361,33 +3814,38 @@ async def ensure_account_read_authorizer(
             auth_key = (account_id, fp, Authorizer, client_id, is_online)
             if cached_authorizers is not None and auth_key in cached_authorizers:
                 authorizer = cached_authorizers[auth_key]
-            elif client is not None:
-                authorizer = Authorizer(
-                    access,
-                    resolver=_HybridEntityResolver(TelethonEntityResolver(client)),
-                    folder_backend=TelethonFolderBackend(client),
-                    cache=folder_cache,
-                )
             else:
-                if _access_requires_folder_cache(access) and folder_cache.load() is None:
-                    raise WatcherAccessUnavailable(
-                        f"Restricted folder access policy for account '{account_id}' cannot be "
-                        "verified offline: folder membership cache is empty."
+                folder_cache = await asyncio.to_thread(_get_store_folder_cache, store, account_id)
+                if client is not None:
+                    authorizer = Authorizer(
+                        access,
+                        resolver=_HybridEntityResolver(TelethonEntityResolver(client)),
+                        folder_backend=TelethonFolderBackend(client),
+                        cache=folder_cache,
                     )
-                authorizer = Authorizer(
-                    access,
-                    resolver=_LocalNumericEntityResolver(),
-                    folder_backend=_CachedOnlyFolderBackend(account_id),
-                    cache=folder_cache,
-                )
-            if cached_authorizers is not None and auth_key not in cached_authorizers:
-                for old_key in [
-                    k
-                    for k in cached_authorizers
-                    if len(k) >= 2 and k[0] == account_id and k[1] == fp
-                ]:
-                    cached_authorizers.pop(old_key, None)
-                cached_authorizers[auth_key] = authorizer
+                else:
+                    if (
+                        _access_requires_folder_cache(access)
+                        and await asyncio.to_thread(folder_cache.load) is None
+                    ):
+                        raise WatcherAccessUnavailable(
+                            f"Restricted folder access policy for account '{account_id}' cannot be "
+                            "verified offline: folder membership cache is empty."
+                        )
+                    authorizer = Authorizer(
+                        access,
+                        resolver=_LocalNumericEntityResolver(),
+                        folder_backend=_CachedOnlyFolderBackend(account_id),
+                        cache=folder_cache,
+                    )
+                if cached_authorizers is not None:
+                    for old_key in [
+                        k
+                        for k in cached_authorizers
+                        if len(k) >= 2 and k[0] == account_id and k[1] == fp
+                    ]:
+                        cached_authorizers.pop(old_key, None)
+                    cached_authorizers[auth_key] = authorizer
 
     if local_authorizers is not None and authorizer is not None:
         local_authorizers[account_id] = authorizer
@@ -3461,7 +3919,9 @@ async def read_authorized_events(
     max_pages = 20
 
     for _page in range(max_pages):
-        page_result, raw_count = _allowed_events_page(store, config, **page_kwargs)
+        page_result, raw_count = await asyncio.to_thread(
+            _allowed_events_page, store, config, **page_kwargs
+        )
         if first_result is None:
             first_result = page_result
         last_page_next_cursor = int(page_result["next_cursor"])
