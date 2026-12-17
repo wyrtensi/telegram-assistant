@@ -310,7 +310,9 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         structured_output=True,
     )
     async def telegram_messages_send_sticker(
-        file: str | None = None,
+        file_base64: str | None = None,
+        filename: str = "sticker.webp",
+        file_url: str | None = None,
         sticker_set: str | None = None,
         index: int = 0,
         emoji: str | None = None,
@@ -326,13 +328,15 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         schedule_at: datetime | None = None,
         delay_seconds: int | None = None,
     ) -> dict[str, Any]:
-        """Send a sticker from a sticker set or local file (WRITE-gated)."""
+        """Send a sticker from a sticker set, base64 payload, or http(s) URL (WRITE-gated)."""
         try:
             return await run_messages_extras_action(
                 _request(provider),  # type: ignore[arg-type]
                 "send_sticker",
                 {
-                    "file": file,
+                    "file_base64": file_base64,
+                    "filename": filename,
+                    "file_url": file_url,
                     "sticker_set": sticker_set,
                     "index": index,
                     "emoji": emoji,
@@ -383,18 +387,20 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         structured_output=True,
     )
     async def telegram_profile_set_photo(
-        file: str,
+        file_base64: str,
+        filename: str = "profile_photo.jpg",
         video: bool = False,
         video_start_ts: float | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Upload a profile photo or video avatar. Requires telegram:admin scope."""
+        """Upload a profile photo or video avatar from base64 data. Requires telegram:admin scope."""
         try:
             _require_mcp_scope(MCP_ADMIN_SCOPE)
             return await account_action(
                 _request(provider),
                 "set_photo",
-                file=file,
+                file_base64=file_base64,
+                filename=filename,
                 video=video,
                 video_start_ts=video_start_ts,
                 dry_run=dry_run,
@@ -448,7 +454,9 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         structured_output=True,
     )
     async def telegram_stories_send(
-        file: str,
+        file_base64: str | None = None,
+        filename: str = "story.jpg",
+        file_url: str | None = None,
         caption: str | None = None,
         privacy: str = "all",
         pinned: bool = False,
@@ -457,13 +465,19 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         telegram_chat_id: int | None = None,
         entity: str | int | None = None,
     ) -> dict[str, Any]:
-        """Publish a photo or video story for the selected account or a channel."""
+        """Publish a photo or video story from base64 data or http(s) URL. Account-level stories require telegram:admin scope."""
         try:
+            if telegram_chat_id is None and (
+                entity is None or (isinstance(entity, str) and not entity.strip())
+            ):
+                _require_mcp_scope(MCP_ADMIN_SCOPE)
             return await run_stories_action(
                 _request(provider),  # type: ignore[arg-type]
                 "send",
                 {
-                    "file": file,
+                    "file_base64": file_base64,
+                    "filename": filename,
+                    "file_url": file_url,
                     "caption": caption,
                     "privacy": privacy,
                     "pinned": pinned,
@@ -486,8 +500,12 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         telegram_chat_id: int | None = None,
         entity: str | int | None = None,
     ) -> dict[str, Any]:
-        """Delete one or more published stories for the selected account or a channel."""
+        """Delete one or more published stories for the selected account or a channel. Account-level stories require telegram:admin scope."""
         try:
+            if telegram_chat_id is None and (
+                entity is None or (isinstance(entity, str) and not entity.strip())
+            ):
+                _require_mcp_scope(MCP_ADMIN_SCOPE)
             return await run_stories_action(
                 _request(provider),  # type: ignore[arg-type]
                 "delete",

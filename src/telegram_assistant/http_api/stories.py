@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from telegram_assistant.access import AccessDenied
+from telegram_assistant.access import AccessDenied, AccessLevel
 from telegram_assistant.entities import AmbiguousEntityError, EntityNotFoundError
 from telegram_assistant.folders import TelethonFolderBackend
 from telegram_assistant.http_api.access import (
@@ -16,6 +21,11 @@ from telegram_assistant.http_api.access import (
     translate_access_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.messages import (
+    decode_base64_attachment,
+    make_url_downloader,
+    validate_file_urls,
+)
 from telegram_assistant.stories import (
     TelethonStoriesBackend,
     delete_stories,
@@ -24,10 +34,19 @@ from telegram_assistant.stories import (
 )
 from telegram_assistant.worker.queue import FloodWaitError
 
+_MAX_STORY_BASE64_BYTES = 20 * 1024 * 1024
+_STORY_LOCAL_FILE_ERROR = (
+    "HTTP server-local file paths are not supported; pass file_base64 with "
+    "filename or file_url"
+)
+
 
 class StorySendBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    file: str = Field(min_length=1)
+    file: str | None = None
+    file_base64: str | None = None
+    filename: str = "story.jpg"
+    file_url: str | None = None
     caption: str | None = None
     privacy: str = "all"
     pinned: bool = False
@@ -83,6 +102,11 @@ async def run_stories_action(
     request: Request, action: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
     try:
+        if action == "send" and payload.get("file") is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=_STORY_LOCAL_FILE_ERROR,
+            )
         backend, folder_backend = await _get_stories_backends(request)
         peer_id = await _resolve_peer(
             request,
@@ -97,17 +121,73 @@ async def run_stories_action(
             )
             return res.to_dict()
         if action == "send":
-            res = await send_story(
-                backend=backend,
-                file=payload["file"],
-                peer_id=peer_id,
-                caption=payload.get("caption"),
-                privacy=payload.get("privacy", "all"),
-                pinned=bool(payload.get("pinned", False)),
-                noforwards=bool(payload.get("noforwards", False)),
-                period=payload.get("period"),
-                authorizer=authorizer,
+            file_base64 = payload.get("file_base64")
+            file_url = payload.get("file_url")
+            has_b64 = file_base64 is not None
+            has_url = file_url is not None
+            if sum([has_b64, has_url]) != 1:
+                raise ValueError("provide exactly one of file_base64 or file_url")
+            if has_b64:
+                raw_filename = str(payload.get("filename") or "story.jpg")
+                data = decode_base64_attachment(
+                    filename=raw_filename,
+                    content_b64=str(file_base64),
+                    max_bytes=_MAX_STORY_BASE64_BYTES,
+                )
+                safe_name = os.path.basename(raw_filename.strip())
+                if safe_name in {"", ".", ".."}:
+                    raise ValueError(f"invalid story filename: {raw_filename!r}")
+                with tempfile.TemporaryDirectory(prefix="tg-story-") as tmpdir:
+                    dest = Path(tmpdir) / safe_name
+                    dest.write_bytes(data)
+                    res = await send_story(
+                        backend=backend,
+                        file=str(dest),
+                        peer_id=peer_id,
+                        caption=payload.get("caption"),
+                        privacy=payload.get("privacy", "all"),
+                        pinned=bool(payload.get("pinned", False)),
+                        noforwards=bool(payload.get("noforwards", False)),
+                        period=payload.get("period"),
+                        authorizer=authorizer,
+                    )
+                return res.to_dict()
+            url_str = str(file_url)
+            validate_file_urls([url_str])
+            if peer_id is not None:
+                await authorizer.require(peer_id, AccessLevel.WRITE)
+            downloader = make_url_downloader(
+                fetcher=getattr(request.app.state, "attachment_fetcher", None)
             )
+            downloaded_path: str | None = None
+            with tempfile.TemporaryDirectory(prefix="tg-story-") as tmpdir:
+                try:
+                    downloaded_path = await downloader(url_str)
+                    dl_path = Path(downloaded_path)
+                    fallback_name = os.path.basename(
+                        str(payload.get("filename") or "story.jpg").strip()
+                    )
+                    if fallback_name in {"", ".", ".."}:
+                        fallback_name = "story.jpg"
+                    target_name = dl_path.name if dl_path.suffix else fallback_name
+                    dest = Path(tmpdir) / target_name
+                    shutil.move(downloaded_path, dest)
+                    downloaded_path = None
+                    res = await send_story(
+                        backend=backend,
+                        file=str(dest),
+                        peer_id=peer_id,
+                        caption=payload.get("caption"),
+                        privacy=payload.get("privacy", "all"),
+                        pinned=bool(payload.get("pinned", False)),
+                        noforwards=bool(payload.get("noforwards", False)),
+                        period=payload.get("period"),
+                        authorizer=authorizer,
+                    )
+                finally:
+                    if downloaded_path is not None:
+                        with suppress(OSError):
+                            os.unlink(downloaded_path)
             return res.to_dict()
         if action == "delete":
             res = await delete_stories(

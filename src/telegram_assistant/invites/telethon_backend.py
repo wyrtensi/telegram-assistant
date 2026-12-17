@@ -37,6 +37,35 @@ def _coerce_ref(ref: str | int) -> str | int:
     return ref if isinstance(ref, int) else coerce_user_ref(ref)
 
 
+def _marked_peer_id(chat: Any) -> int | None:
+    """Return Telegram's marked peer id (``-100<id>`` for channels, ``-<id>`` for basic chats)."""
+    if chat is None:
+        return None
+    from telethon import utils
+    from telethon.tl import types
+
+    try:
+        return int(utils.get_peer_id(chat))
+    except (TypeError, ValueError):
+        pass
+    raw_id = getattr(chat, "id", None)
+    if raw_id is None:
+        return None
+    cid = int(raw_id)
+    if cid < 0:
+        return cid
+    cls_name = type(chat).__name__
+    if (
+        cls_name in {"Channel", "ChannelForbidden"}
+        or getattr(chat, "megagroup", False)
+        or getattr(chat, "broadcast", False)
+    ):
+        return int(utils.get_peer_id(types.PeerChannel(cid)))
+    if cls_name in {"Chat", "ChatForbidden"}:
+        return int(utils.get_peer_id(types.PeerChat(cid)))
+    return cid
+
+
 def _to_invite_info(raw: Any) -> InviteLinkInfo:
     invite = getattr(raw, "invite", raw)
     return InviteLinkInfo(
@@ -299,7 +328,7 @@ class TelethonInviteBackend:
         chat_id: int,
         link: str,
         title: str | None = None,
-        expire_date: datetime | None = None,
+        expire_date: datetime | int | None = None,
         usage_limit: int | None = None,
         request_needed: bool | None = None,
     ) -> InviteLinkInfo:
@@ -413,7 +442,7 @@ class TelethonInviteBackend:
                 participants_count=getattr(chat, "participants_count", None),
                 already_member=True,
                 request_needed=False,
-                chat_id=int(chat.id) if getattr(chat, "id", None) is not None else None,
+                chat_id=_marked_peer_id(chat),
                 channel=bool(getattr(chat, "megagroup", False) or getattr(chat, "broadcast", False)),
                 broadcast=bool(getattr(chat, "broadcast", False)),
                 megagroup=bool(getattr(chat, "megagroup", False)),
@@ -427,7 +456,7 @@ class TelethonInviteBackend:
                 participants_count=getattr(chat, "participants_count", None),
                 already_member=False,
                 request_needed=False,
-                chat_id=int(chat.id) if getattr(chat, "id", None) is not None else None,
+                chat_id=_marked_peer_id(chat),
                 channel=bool(getattr(chat, "megagroup", False) or getattr(chat, "broadcast", False)),
                 broadcast=bool(getattr(chat, "broadcast", False)),
                 megagroup=bool(getattr(chat, "megagroup", False)),
@@ -460,9 +489,7 @@ class TelethonInviteBackend:
         except Exception as exc:
             if _is_already_member_error(exc):
                 chat = getattr(exc, "chat", None)
-                chat_id = (
-                    int(chat.id) if getattr(chat, "id", None) is not None else None
-                )
+                chat_id = _marked_peer_id(chat)
                 title = getattr(chat, "title", None)
                 if chat_id is None:
                     try:
@@ -490,7 +517,7 @@ class TelethonInviteBackend:
             return JoinByInviteResult(
                 status="already_member",
                 already_member=True,
-                chat_id=int(chat.id) if getattr(chat, "id", None) is not None else None,
+                chat_id=_marked_peer_id(chat),
                 title=getattr(chat, "title", None),
             )
 
@@ -499,7 +526,7 @@ class TelethonInviteBackend:
         return JoinByInviteResult(
             status="joined",
             already_member=False,
-            chat_id=int(chat.id) if getattr(chat, "id", None) is not None else None,
+            chat_id=_marked_peer_id(chat),
             title=getattr(chat, "title", None),
         )
 

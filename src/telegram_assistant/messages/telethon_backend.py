@@ -23,7 +23,10 @@ from typing import TYPE_CHECKING, Any
 from telegram_assistant.messages import media_probe
 from telegram_assistant.messages.service import RecentMessage
 from telegram_assistant.observability.logging import get_logger
-from telegram_assistant.telegram_client.errors import translate_flood_wait
+from telegram_assistant.telegram_client.errors import (
+    classify_account_safety_error,
+    translate_rpc_error,
+)
 
 _log = get_logger(__name__)
 
@@ -72,12 +75,16 @@ async def _fetch_full_rich_message(client: Any, peer: Any, msg_id: int) -> Any |
     try:
         result = await client(GetRichMessageRequest(peer=peer, id=msg_id))
     except Exception as exc:
-        if type(exc).__name__ in {
-            "FloodWaitError",
-            "FloodPremiumWaitError",
-            "SlowModeWaitError",
-            "PacedFloodWaitError",
-        }:
+        if (
+            type(exc).__name__
+            in {
+                "FloodWaitError",
+                "FloodPremiumWaitError",
+                "SlowModeWaitError",
+                "PacedFloodWaitError",
+            }
+            or classify_account_safety_error(exc) is not None
+        ):
             raise
         _log.warning(
             "rich message full body unavailable, rendering the preview",
@@ -166,7 +173,7 @@ class TelethonMessageReadBackend:
                     )
                 )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
         return out
 
 
@@ -296,7 +303,7 @@ def _translate_rich_send_error(exc: BaseException, *, chat_id: int) -> BaseExcep
         return ValueError(
             f"a media caption in this rich message is too long: {name}: {exc}"
         )
-    return translate_flood_wait(exc)
+    return translate_rpc_error(exc)
 
 
 def _document_attributes(
@@ -495,6 +502,64 @@ def _extract_rich_message_id(result: Any, *, random_id: int | None = None) -> in
     return None
 
 
+def _extract_sent_media_id(result: Any, *, random_id: int | None = None) -> int:
+    """Extract the sent message id from a raw ``messages.SendMediaRequest`` result."""
+    msg_id = _extract_rich_message_id(result, random_id=random_id)
+    if msg_id is not None and msg_id > 0:
+        return msg_id
+    raw_id = getattr(result, "id", None)
+    if isinstance(raw_id, int) and raw_id > 0:
+        return raw_id
+    raise ValueError(
+        f"SendMediaRequest returned no message id in {type(result).__name__}"
+    )
+
+
+def _extract_multi_media_ids(result: Any, *, random_ids: list[int]) -> list[int]:
+    """Extract ordered message ids from a raw ``messages.SendMultiMediaRequest`` result."""
+    if isinstance(result, (list, tuple)):
+        return [_message_id(m) for m in result]
+    updates = getattr(result, "updates", None)
+    if isinstance(updates, list):
+        candidates = updates
+    else:
+        single = getattr(result, "update", None)
+        candidates = [single] if single is not None else [result]
+
+    id_by_random: dict[int, int] = {}
+    ordered_update_ids: list[int] = []
+    for update in candidates:
+        if type(update).__name__ == "UpdateMessageID":
+            uid = getattr(update, "id", None)
+            rid = getattr(update, "random_id", None)
+            if uid is not None:
+                int_uid = int(uid)
+                ordered_update_ids.append(int_uid)
+                if rid is not None:
+                    id_by_random[int(rid)] = int_uid
+
+    if random_ids and all(rid in id_by_random for rid in random_ids):
+        return [id_by_random[rid] for rid in random_ids]
+    if ordered_update_ids:
+        return ordered_update_ids
+
+    msg_ids: list[int] = []
+    for update in candidates:
+        if type(update).__name__ in (
+            "UpdateNewMessage",
+            "UpdateNewChannelMessage",
+            "UpdateNewScheduledMessage",
+        ):
+            mid = getattr(getattr(update, "message", None), "id", None)
+            if mid is not None:
+                msg_ids.append(int(mid))
+    if msg_ids:
+        return msg_ids
+    raise ValueError(
+        f"SendMultiMediaRequest returned no message ids in {type(result).__name__}"
+    )
+
+
 class TelethonMessageBackend:
     """Adapter from the Telethon ``TelegramClient`` to :class:`MessageBackend`.
 
@@ -564,6 +629,23 @@ class TelethonMessageBackend:
         temp_paths: list[Path] = []
         try:
             if files:
+                if invert_media or (spoiler and len(files) > 1):
+                    return await self._send_media_with_tl(
+                        chat_id=chat_id,
+                        text=text,
+                        files=files,
+                        topic_id=topic_id,
+                        reply_to_message_id=reply_to_message_id,
+                        schedule_at=schedule_at,
+                        parse_mode=parse_mode,
+                        silent=silent,
+                        voice_note=voice_note,
+                        video_note=video_note,
+                        force_document=force_document,
+                        spoiler=spoiler,
+                        invert_media=invert_media,
+                        temp_paths=temp_paths,
+                    )
                 kwargs: dict[str, Any] = {
                     # An empty caption must be ``None`` so Telethon doesn't send
                     # a stray empty-text message alongside the media.
@@ -577,8 +659,6 @@ class TelethonMessageBackend:
                     kwargs["parse_mode"] = parse_mode
                 if silent:
                     kwargs["silent"] = True
-                if invert_media:
-                    kwargs["invert_media"] = True
                 if force_document:
                     kwargs["force_document"] = True
                     prepared_files: Any = list(files)
@@ -593,7 +673,10 @@ class TelethonMessageBackend:
                     )
                     kwargs["video_note"] = True
                 elif spoiler:
-                    prepared_files = await self._prepare_spoiler_files(files)
+                    # Pass a single InputMedia (NOT wrapped in a list) so Telethon
+                    # calls SendMediaRequest directly instead of _send_album,
+                    # which would strip spoiler=True in Telethon 1.46.
+                    prepared_files = (await self._prepare_spoiler_files(files))[0]
                 else:
                     prepared_files = await self._prepare_plain_files(files)
                 sent = await self._client.send_file(
@@ -615,11 +698,207 @@ class TelethonMessageBackend:
                     kwargs["link_preview"] = False
                 sent = await self._client.send_message(chat_id, text, **kwargs)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
         finally:
             for tmp in temp_paths:
                 tmp.unlink(missing_ok=True)
         return _message_ids(sent)
+
+    async def _parse_caption(
+        self, text: str, parse_mode: str | None
+    ) -> tuple[str, list[Any] | None]:
+        """Parse caption text and formatting entities respecting ``parse_mode``."""
+        if not text:
+            return "", None
+        if parse_mode is None:
+            return text, None
+        parse_fn = getattr(self._client, "_parse_message_text", None)
+        if callable(parse_fn):
+            parsed, entities = await parse_fn(text, parse_mode)
+            return str(parsed), list(entities) if entities else None
+        from telethon import utils
+
+        parser = utils.sanitize_parse_mode(parse_mode)
+        if not parser:
+            return text, None
+        parsed, entities = parser.parse(text)
+        return str(parsed), list(entities) if entities else None
+
+    async def _build_uploaded_media(
+        self,
+        path: str,
+        *,
+        spoiler: bool,
+        force_document: bool,
+        voice_note: bool,
+        video_note: bool,
+        temp_paths: list[Path],
+    ) -> Any:
+        """Upload ``path`` and build a TL ``InputMediaUploaded*`` object."""
+        from telethon import utils
+        from telethon.tl import types
+
+        if voice_note:
+            return await self._prepare_voice_note(path, temp_paths=temp_paths)
+        if video_note:
+            return await self._prepare_video_note(
+                path, spoiler=spoiler, force_upload=True
+            )
+        handle = await self._client.upload_file(path)
+        is_local = isinstance(path, str) and Path(path).is_file()
+        if not force_document and utils.is_image(path):
+            return types.InputMediaUploadedPhoto(
+                file=handle,
+                spoiler=True if spoiler else None,
+            )
+        if force_document:
+            attributes: list[Any] = [
+                types.DocumentAttributeFilename(file_name=Path(path).name)
+            ]
+            mime_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+            thumb = None
+        else:
+            probe = (
+                await asyncio.to_thread(media_probe.probe_media, path)
+                if is_local
+                else None
+            )
+            kind = (
+                "video"
+                if utils.is_video(path)
+                else ("audio" if utils.is_audio(path) else "document")
+            )
+            if kind in ("video", "audio"):
+                attributes, mime_type = _document_attributes(
+                    path,
+                    kind,
+                    probe=probe,
+                    title=Path(path).stem if kind == "audio" else None,
+                )
+            else:
+                attributes = [
+                    types.DocumentAttributeFilename(file_name=Path(path).name)
+                ]
+                mime_type = (
+                    mimetypes.guess_type(path)[0] or "application/octet-stream"
+                )
+            thumb = None
+            if is_local and kind == "video":
+                thumb = await self._upload_video_thumbnail(
+                    path=path, duration=probe.duration or 0.0 if probe else 0.0
+                )
+            elif is_local and kind == "audio" and probe is not None and probe.has_cover_art:
+                thumb = await self._upload_audio_cover_art(path=path)
+        return types.InputMediaUploadedDocument(
+            file=handle,
+            mime_type=mime_type,
+            attributes=attributes,
+            thumb=thumb,
+            force_file=True if force_document else None,
+            spoiler=True if spoiler else None,
+        )
+
+    async def _send_media_with_tl(
+        self,
+        *,
+        chat_id: int,
+        text: str,
+        files: tuple[str, ...],
+        topic_id: int | None,
+        reply_to_message_id: int | None,
+        schedule_at: datetime | None,
+        parse_mode: str | None,
+        silent: bool,
+        voice_note: bool,
+        video_note: bool,
+        force_document: bool,
+        spoiler: bool,
+        invert_media: bool,
+        temp_paths: list[Path],
+    ) -> int | list[int]:
+        """Send single media or album directly via TL ``SendMediaRequest`` / ``SendMultiMediaRequest``.
+
+        Telethon 1.46's high-level ``send_file`` ignores ``invert_media`` and
+        strips ``spoiler`` inside ``_send_album``. Calling the raw TL requests
+        preserves both flags faithfully for single items and albums alike.
+        """
+        from telethon import utils
+        from telethon.tl import functions, types
+
+        peer = await self._client.get_input_entity(chat_id)
+        caption_text, msg_entities = await self._parse_caption(text, parse_mode)
+
+        reply_to_obj: Any = None
+        if reply_to_message_id is not None:
+            reply_to_obj = types.InputReplyToMessage(
+                reply_to_msg_id=reply_to_message_id, top_msg_id=topic_id
+            )
+        elif topic_id is not None:
+            reply_to_obj = types.InputReplyToMessage(reply_to_msg_id=topic_id)
+
+        if len(files) == 1:
+            media = await self._build_uploaded_media(
+                files[0],
+                spoiler=spoiler,
+                force_document=force_document,
+                voice_note=voice_note,
+                video_note=video_note,
+                temp_paths=temp_paths,
+            )
+            send_req = functions.messages.SendMediaRequest(
+                peer=peer,
+                media=media,
+                message=caption_text,
+                entities=msg_entities,
+                silent=silent or None,
+                invert_media=invert_media or None,
+                reply_to=reply_to_obj,
+                schedule_date=schedule_at,
+            )
+            result = await self._client(send_req)
+            return _extract_sent_media_id(
+                result, random_id=getattr(send_req, "random_id", None)
+            )
+
+        items: list[Any] = []
+        random_ids: list[int] = []
+        for idx, path in enumerate(files):
+            uploaded_media = await self._build_uploaded_media(
+                path,
+                spoiler=spoiler,
+                force_document=force_document,
+                voice_note=False,
+                video_note=False,
+                temp_paths=temp_paths,
+            )
+            uploaded_res = await self._client(
+                functions.messages.UploadMediaRequest(
+                    peer=peer, media=uploaded_media
+                )
+            )
+            fm = utils.get_input_media(uploaded_res)
+            if spoiler:
+                fm.spoiler = True
+            single = types.InputSingleMedia(
+                media=fm,
+                message=caption_text if idx == 0 else "",
+                entities=msg_entities if idx == 0 else None,
+            )
+            items.append(single)
+            rid = getattr(single, "random_id", None)
+            if rid is not None:
+                random_ids.append(int(rid))
+
+        multi_req = functions.messages.SendMultiMediaRequest(
+            peer=peer,
+            multi_media=items,
+            silent=silent or None,
+            invert_media=invert_media or None,
+            reply_to=reply_to_obj,
+            schedule_date=schedule_at,
+        )
+        result = await self._client(multi_req)
+        return _extract_multi_media_ids(result, random_ids=random_ids)
 
     async def _prepare_voice_note(
         self, path: str, *, temp_paths: list[Path]
@@ -652,12 +931,14 @@ class TelethonMessageBackend:
             attributes=[types.DocumentAttributeAudio(duration=duration, voice=True)],
         )
 
-    async def _prepare_video_note(self, path: str, *, spoiler: bool) -> Any:
+    async def _prepare_video_note(
+        self, path: str, *, spoiler: bool, force_upload: bool = False
+    ) -> Any:
         from telethon.tl import types
 
         if not (isinstance(path, str) and Path(path).is_file()):
             return path
-        if not spoiler:
+        if not spoiler and not force_upload:
             return path
         probe = await asyncio.to_thread(media_probe.probe_media, path)
         duration = float(probe.duration) if probe is not None and probe.duration else 0.0
@@ -678,7 +959,7 @@ class TelethonMessageBackend:
                 )
             ],
             thumb=thumb,
-            spoiler=True,
+            spoiler=True if spoiler else None,
         )
 
     async def _prepare_spoiler_files(self, files: tuple[str, ...]) -> list[Any]:
@@ -979,7 +1260,7 @@ class TelethonMessageBackend:
         try:
             peer = await self._client.get_input_entity(chat_id)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
 
         rich_kwargs: dict[str, Any] = {}
         if rich_files:
@@ -1047,7 +1328,7 @@ class TelethonDeleteBackend:
                 entity, list(message_ids), revoke=revoke
             )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
         return len(message_ids)
 
 
@@ -1086,7 +1367,7 @@ class TelethonEditBackend:
             reason = _EDIT_REJECTION_REASONS.get(type(exc).__name__)
             if reason is not None:
                 raise MessageEditRejected(str(exc), reason=reason) from exc
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
         return message_id
 
 
@@ -1119,7 +1400,7 @@ class TelethonReactionBackend:
                 )
             )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
 
 
 class TelethonPinBackend:
@@ -1147,7 +1428,7 @@ class TelethonPinBackend:
                 pm_oneside=pm_oneside,
             )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
 
     async def unpin_message(
         self, *, chat_id: int, message_id: int | None
@@ -1156,7 +1437,7 @@ class TelethonPinBackend:
             entity = await self._client.get_input_entity(chat_id)
             await self._client.unpin_message(entity, message_id)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
 
 
 class TelethonMediaDownloadBackend:
@@ -1185,7 +1466,7 @@ class TelethonMediaDownloadBackend:
         try:
             msg = await self._get_message(chat_id, message_id)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
         if msg is None or getattr(msg, "media", None) is None:
             return None
         file = getattr(msg, "file", None)
@@ -1208,7 +1489,7 @@ class TelethonMediaDownloadBackend:
                 )
             saved = await self._client.download_media(msg, file=target_path)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
         if saved is None:
             raise ValueError(
                 f"download of message {message_id} in chat {chat_id} produced no file"
@@ -1514,7 +1795,7 @@ class TelethonSearchBackend:
                 if int(getattr(page[0], "id", 0) or 0) <= page_size:
                     break
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
         return out[:limit]
 
 
@@ -1547,7 +1828,7 @@ class TelethonForwardBackend:
                 from_peer=from_peer,
             )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
         return _forwarded_message_ids(sent, message_ids)
 
 

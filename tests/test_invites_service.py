@@ -475,19 +475,25 @@ class _FakeTelethonClient:
 
 @pytest.mark.asyncio
 async def test_telethon_invite_backend_join_handles_already_member_idempotently() -> None:
+    from telethon.tl import types
+
     class UserAlreadyParticipantError(Exception):
         message = "USER_ALREADY_PARTICIPANT"
 
-    class ChatInviteAlready:
-        def __init__(self) -> None:
-            self.chat = type("Channel", (), {"id": 5555, "title": "Existing Group", "participants_count": 4})()
+    channel = types.Channel(
+        id=1234567890,
+        title="Existing Group",
+        photo=types.ChatPhotoEmpty(),
+        date=datetime.now(UTC),
+        megagroup=True,
+    )
 
     def _handler(req: Any) -> Any:
         name = type(req).__name__
         if name == "ImportChatInviteRequest":
             raise UserAlreadyParticipantError("already in group")
         if name == "CheckChatInviteRequest":
-            return ChatInviteAlready()
+            return types.ChatInviteAlready(chat=channel)
         raise AssertionError(f"unexpected request {name}")
 
     client = _FakeTelethonClient(_handler)
@@ -496,12 +502,14 @@ async def test_telethon_invite_backend_join_handles_already_member_idempotently(
     result = await backend.join_by_invite_link(invite_hash="AbCdEf123456")
     assert result.status == "already_member"
     assert result.already_member is True
-    assert result.chat_id == 5555
+    assert result.chat_id == -1001234567890
     assert result.title == "Existing Group"
 
 
 @pytest.mark.asyncio
 async def test_telethon_invite_backend_join_handles_request_sent_and_direct_chat_invite_already() -> None:
+    from telethon.tl import types
+
     class InviteRequestSentError(Exception):
         message = "INVITE_REQUEST_SENT"
 
@@ -512,15 +520,20 @@ async def test_telethon_invite_backend_join_handles_request_sent_and_direct_chat
     assert res.request_needed is True
     assert res.already_member is False
 
-    class ChatInviteAlready:
-        chat = type("Channel", (), {"id": 888, "title": "Direct Already"})()
-
-    client2 = _FakeTelethonClient(lambda _req: ChatInviteAlready())
+    basic_chat = types.Chat(
+        id=888,
+        title="Direct Already",
+        photo=types.ChatPhotoEmpty(),
+        participants_count=5,
+        date=datetime.now(UTC),
+        version=0,
+    )
+    client2 = _FakeTelethonClient(lambda _req: types.ChatInviteAlready(chat=basic_chat))
     backend2 = TelethonInviteBackend(client2)
     res2 = await backend2.join_by_invite_link(invite_hash="AbCdEf123456")
     assert res2.status == "already_member"
     assert res2.already_member is True
-    assert res2.chat_id == 888
+    assert res2.chat_id == -888
 
 
 @pytest.mark.asyncio

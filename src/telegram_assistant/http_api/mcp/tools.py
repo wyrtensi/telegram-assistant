@@ -281,11 +281,11 @@ from telegram_assistant.members import (
     bulk_add_members,
     bulk_remove_members,
     list_members,
-    normalize_user_ref,
     protected_user_set,
 )
 from telegram_assistant.members.service import (
     ProtectedAccountError,
+    check_protected_member,
     demote_member,
     promote_member,
     restrict_member,
@@ -2042,6 +2042,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             store = _topic_store_or_503(request)  # type: ignore[arg-type]
             chat_id = await _resolve_chat_id(body, request)  # type: ignore[arg-type]
             await _enforce_write(request, chat_id)  # type: ignore[arg-type]
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
             result, op = await create_topic(
                 backend=backend,
                 store=store,
@@ -2052,6 +2055,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     message=body.message,
                 ),
                 plugins=request.app.state.plugin_registry,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -2104,6 +2109,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 request=request,  # type: ignore[arg-type]
             )
             await _enforce_write(request, chat_id)  # type: ignore[arg-type]
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
             result, op = await bulk_create_topics(
                 backend=backend,
                 store=store,
@@ -2115,6 +2123,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     operation_id=operation_id,
                 ),
                 plugins=request.app.state.plugin_registry,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_status"] = op.status.value
@@ -2570,8 +2580,16 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     blocked: list[str] = []
                     for item in body.items:
                         try:
-                            if normalize_user_ref(item.user).value in protected:
-                                blocked.append(item.user)
+                            await check_protected_member(
+                                item.user,
+                                protected,
+                                force=False,
+                                action="remove",
+                                dry_run=False,
+                                backend=backend,
+                            )
+                        except ProtectedAccountError:
+                            blocked.append(item.user)
                         except ValueError:
                             continue
                     if blocked:
@@ -2606,6 +2624,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     request,
                     folder_backend=_member_folder_backend_optional(request),  # type: ignore[arg-type]
                 ),
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
                 rate_gate=rate_gate,
                 account_id=account_id,
             )
@@ -3409,6 +3428,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 protected_users=protected,
                 force=body.force,
                 authorizer=authorizer,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
                 rate_gate=rate_gate,
                 account_id=account_id,
             )
@@ -3455,7 +3475,13 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         force: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Restrict or mute a member's permissions without kicking them (WRITE-gated)."""
+        """Restrict or mute a member's permissions without kicking them (WRITE-gated).
+
+        WARNING — POLARITY: Every boolean permission flag follows Telegram's
+        ``ChatBannedRights`` polarity: ``True`` RESTRICTS/FORBIDS that action
+        and ``False`` ALLOWS it (the opposite of ``telegram_chats_default_rights``
+        ``allow_*`` flags).
+        """
         request = _request(provider)
         try:
             body = MemberRestrictBody(
@@ -3546,6 +3572,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 protected_users=protected,
                 force=body.force,
                 authorizer=authorizer,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
                 rate_gate=rate_gate,
                 account_id=account_id,
             )
@@ -3602,6 +3629,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 user=body.user,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
                 rate_gate=rate_gate,
                 account_id=account_id,
             )
@@ -4051,18 +4079,18 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         folder_id: int | None = None,
         start_param: str | None = None,
         as_admin: bool = False,
-        change_info: bool = True,
+        change_info: bool = False,
         post_messages: bool = False,
         edit_messages: bool = False,
-        delete_messages: bool = True,
+        delete_messages: bool = False,
         ban_users: bool = True,
         invite_users: bool = True,
         pin_messages: bool = True,
         manage_topics: bool = True,
-        manage_call: bool = True,
+        manage_call: bool = False,
         add_admins: bool = False,
         anonymous: bool = False,
-        other: bool = True,
+        other: bool = False,
         post_stories: bool = False,
         edit_stories: bool = False,
         delete_stories: bool = False,
@@ -4360,6 +4388,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 rank=body.rank,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
                 rate_gate=rate_gate,
                 account_id=account_id,
             )
@@ -4431,6 +4460,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 protected_users=protected,
                 force=body.force,
                 authorizer=authorizer,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
                 rate_gate=rate_gate,
                 account_id=account_id,
             )

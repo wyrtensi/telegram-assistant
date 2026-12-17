@@ -40,10 +40,10 @@ from telegram_assistant.members import (
     bulk_add_members,
     bulk_remove_members,
     list_members,
-    normalize_user_ref,
     protected_user_set,
 )
 from telegram_assistant.members.service import (
+    check_protected_member,
     demote_member,
     promote_member,
     restrict_member,
@@ -139,30 +139,36 @@ class MemberDemoteBody(_MemberModerationBaseBody):
     force: bool = False
 
 
+_RESTRICT_POLARITY_DESC = (
+    "If True, RESTRICT/FORBID this permission "
+    "(opposite of chats default-rights allow_* flags)."
+)
+
+
 class MemberRestrictBody(_MemberModerationBaseBody):
     until_date: datetime | int | None = None
-    send_messages: bool = True
-    send_media: bool = True
-    send_stickers: bool = True
-    send_gifs: bool = True
-    send_games: bool = True
-    send_inline: bool = True
-    embed_links: bool = True
-    send_polls: bool = True
-    change_info: bool = False
-    invite_users: bool = False
-    pin_messages: bool = False
-    manage_topics: bool = False
-    send_photos: bool | None = None
-    send_videos: bool | None = None
-    send_roundvideos: bool | None = None
-    send_audios: bool | None = None
-    send_voices: bool | None = None
-    send_docs: bool | None = None
-    send_plain: bool | None = None
-    edit_rank: bool = False
-    send_reactions: bool = False
-    manage_linked_peers: bool = False
+    send_messages: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    send_media: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    send_stickers: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    send_gifs: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    send_games: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    send_inline: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    embed_links: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    send_polls: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    change_info: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    invite_users: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    pin_messages: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    manage_topics: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    send_photos: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    send_videos: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    send_roundvideos: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    send_audios: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    send_voices: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    send_docs: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    send_plain: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    edit_rank: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    send_reactions: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    manage_linked_peers: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
     force: bool = False
 
 
@@ -511,12 +517,27 @@ def build_router() -> APIRouter:
                     plugins=request.app.state.plugin_registry,
                 )
                 blocked: list[str] = []
-                for it in body.items:
-                    try:
-                        if normalize_user_ref(it.user).value in protected:
+                try:
+                    for it in body.items:
+                        try:
+                            await check_protected_member(
+                                it.user,
+                                protected,
+                                force=False,
+                                action="remove",
+                                dry_run=False,
+                                backend=backend,
+                            )
+                        except ProtectedAccountError:
                             blocked.append(it.user)
-                    except ValueError:
-                        continue
+                        except ValueError:
+                            continue
+                except (BudgetExceededError, AccountSafetyError) as exc:
+                    translated = translate_safety_or_budget_error(exc)
+                    assert translated is not None
+                    raise translated from exc
+                except FloodWaitError as exc:
+                    raise _translate_flood_wait(exc) from exc
                 if blocked:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
@@ -561,6 +582,7 @@ def build_router() -> APIRouter:
                 queue=queue,
                 request=domain_request,
                 authorizer=authorizer,
+                pacer=_build_member_pacer(request),
                 rate_gate=rate_gate,
                 account_id=account_id,
             )
@@ -634,6 +656,7 @@ def build_router() -> APIRouter:
                 protected_users=protected,
                 force=body.force,
                 authorizer=authorizer,
+                pacer=_build_member_pacer(request),
                 rate_gate=rate_gate,
                 account_id=account_id,
             )
@@ -721,6 +744,7 @@ def build_router() -> APIRouter:
                 protected_users=protected,
                 force=body.force,
                 authorizer=authorizer,
+                pacer=_build_member_pacer(request),
                 rate_gate=rate_gate,
                 account_id=account_id,
             )
@@ -775,6 +799,7 @@ def build_router() -> APIRouter:
                 user=body.user,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                pacer=_build_member_pacer(request),
                 rate_gate=rate_gate,
                 account_id=account_id,
             )
@@ -840,6 +865,7 @@ def build_router() -> APIRouter:
                 rank=body.rank,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                pacer=_build_member_pacer(request),
                 rate_gate=rate_gate,
                 account_id=account_id,
             )
@@ -896,6 +922,7 @@ def build_router() -> APIRouter:
                 protected_users=protected,
                 force=body.force,
                 authorizer=authorizer,
+                pacer=_build_member_pacer(request),
                 rate_gate=rate_gate,
                 account_id=account_id,
             )

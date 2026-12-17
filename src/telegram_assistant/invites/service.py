@@ -307,7 +307,7 @@ class InviteBackend(Protocol):
         chat_id: int,
         link: str,
         title: str | None = None,
-        expire_date: datetime | None = None,
+        expire_date: datetime | int | None = None,
         usage_limit: int | None = None,
         request_needed: bool | None = None,
     ) -> InviteLinkInfo: ...
@@ -550,6 +550,8 @@ async def edit_invite_link(
         raise ValueError("expire_seconds must be a positive integer")
     if usage_limit is not _UNSET and usage_limit is not None and usage_limit <= 0:
         raise ValueError("usage_limit must be a positive integer")
+    if request_needed is not _UNSET and request_needed is None:
+        raise ValueError("request_needed cannot be null; pass true or false")
 
     chat_id = await _resolve_chat_id(chat_ref, resolver)
     if authorizer is not None:
@@ -578,16 +580,34 @@ async def edit_invite_link(
             ],
         )
 
-    expire_date: datetime | None = None
-    if expire_seconds is not _UNSET and expire_seconds is not None:
+    expire_date: datetime | int | None
+    if expire_seconds is _UNSET:
+        expire_date = None
+    elif expire_seconds is None:
+        expire_date = 0
+    else:
         expire_date = datetime.now(UTC) + timedelta(seconds=expire_seconds)
+
+    if usage_limit is _UNSET:
+        effective_usage_limit: int | None = None
+    elif usage_limit is None:
+        effective_usage_limit = 0
+    else:
+        effective_usage_limit = usage_limit
+
+    if title is _UNSET:
+        effective_title: str | None = None
+    elif title is None:
+        effective_title = ""
+    else:
+        effective_title = title
 
     return await backend.edit_invite_link(
         chat_id=chat_id,
         link=cleaned_link,
-        title=None if title is _UNSET else title,
+        title=effective_title,
         expire_date=expire_date,
-        usage_limit=None if usage_limit is _UNSET else usage_limit,
+        usage_limit=effective_usage_limit,
         request_needed=None if request_needed is _UNSET else request_needed,
     )
 

@@ -106,6 +106,33 @@ def _alert_type_for_safety_error(exc: AccountSafetyError) -> AlertType:
     return AlertType.ACCOUNT_FROZEN
 
 
+def _check_account_quarantine(
+    rate_gate: Any | None,
+    account_id: str | None,
+) -> None:
+    """Fail fast when ``account_id`` currently has an active quarantine."""
+    if rate_gate is None:
+        return
+    get_fn = getattr(rate_gate, "get_quarantine", None)
+    if not callable(get_fn):
+        return
+    acct = account_id or "default"
+    record = get_fn(acct)
+    if not record:
+        return
+    until_ts = record.get("until_ts")
+    remaining: int | None = None
+    if until_ts is not None:
+        remaining = max(0, int(round(float(until_ts) - time.time())))
+    reason = record.get("reason") or "account_safety_error"
+    raise AccountSafetyError(
+        f"Account {acct!r} is quarantined ({reason})",
+        code="account_quarantined",
+        account_id=acct,
+        quarantine_seconds=remaining,
+    )
+
+
 async def _record_safety_incident(
     exc: AccountSafetyError,
     *,
@@ -743,6 +770,7 @@ async def bulk_add_members(
     # Adding members mutates the chat — gate the whole bulk with WRITE up front.
     if authorizer is not None:
         await authorizer.require(request.telegram_chat_id, AccessLevel.WRITE)
+    _check_account_quarantine(rate_gate, account_id)
     # Drop blank/whitespace-only user references up front so a stray empty
     # string no longer raises in normalize_user_ref and aborts the whole batch.
     items = [it for it in request.items if it.user is not None and str(it.user).strip()]
@@ -1362,6 +1390,7 @@ async def bulk_remove_members(
     # Removing members mutates the chat — gate the whole bulk with WRITE up front.
     if authorizer is not None:
         await authorizer.require(request.telegram_chat_id, AccessLevel.WRITE)
+    _check_account_quarantine(rate_gate, account_id)
     normalized_per_item: list[NormalizedMember] = [
         normalize_user_ref(it.user) for it in request.items
     ]
@@ -1820,6 +1849,8 @@ async def promote_member(
     normalized = normalize_user_ref(user)
     if authorizer is not None:
         await authorizer.require(chat_id, AccessLevel.WRITE)
+    if not dry_run:
+        _check_account_quarantine(rate_gate, account_id)
     details: dict[str, Any] = {
         "change_info": bool(change_info),
         "post_messages": bool(post_messages),
@@ -1909,23 +1940,69 @@ class ProtectedAccountError(ValueError):
     """Raised when a moderation action targets a protected account without ``force=True``."""
 
 
-def _check_protected_member(
+async def _resolve_uid_for_protection(
     normalized: NormalizedMember,
-    *,
-    action: str,
+    backend: Any | None,
+) -> int | None:
+    if normalized.kind == "user_id":
+        try:
+            return int(normalized.value)
+        except ValueError:
+            return None
+    if backend is None:
+        return None
+    resolve_fn = getattr(backend, "resolve_user_id", None)
+    if not callable(resolve_fn):
+        return None
+    res = await resolve_fn(normalized.value)
+    return int(res) if res is not None else None
+
+
+async def check_protected_member(
+    user: str | NormalizedMember,
     protected_users: Iterable[str] | None,
-    force: bool,
-    dry_run: bool,
+    *,
+    force: bool = False,
+    action: str,
+    dry_run: bool = False,
+    backend: Any | None = None,
 ) -> list[str]:
+    """Check whether ``user`` matches any protected account by string or resolved user ID."""
     if force or not protected_users:
         return []
-    protected_norm: set[str] = set()
+    normalized = (
+        user if isinstance(user, NormalizedMember) else normalize_user_ref(user)
+    )
+    protected_norm: list[NormalizedMember] = []
+    protected_values: set[str] = set()
     for entry in protected_users:
         try:
-            protected_norm.add(normalize_user_ref(entry).value)
+            norm_entry = normalize_user_ref(entry)
         except ValueError:
             continue
-    if normalized.value not in protected_norm:
+        if norm_entry.value not in protected_values:
+            protected_values.add(norm_entry.value)
+            protected_norm.append(norm_entry)
+    if not protected_values:
+        return []
+
+    matched = normalized.value in protected_values
+    if (
+        not matched
+        and backend is not None
+        and callable(getattr(backend, "resolve_user_id", None))
+    ):
+        target_uid = await _resolve_uid_for_protection(normalized, backend)
+        if target_uid is not None:
+            protected_uids: set[int] = set()
+            for norm_entry in protected_norm:
+                uid = await _resolve_uid_for_protection(norm_entry, backend)
+                if uid is not None:
+                    protected_uids.add(uid)
+            if target_uid in protected_uids:
+                matched = True
+
+    if not matched:
         return []
     if dry_run:
         return [
@@ -1933,6 +2010,25 @@ def _check_protected_member(
         ]
     raise ProtectedAccountError(
         f"refusing to {action} protected account {normalized.value} without force=True"
+    )
+
+
+async def _check_protected_member(
+    normalized: NormalizedMember,
+    *,
+    action: str,
+    protected_users: Iterable[str] | None,
+    force: bool,
+    dry_run: bool,
+    backend: Any | None = None,
+) -> list[str]:
+    return await check_protected_member(
+        normalized,
+        protected_users,
+        force=force,
+        action=action,
+        dry_run=dry_run,
+        backend=backend,
     )
 
 
@@ -1955,12 +2051,15 @@ async def demote_member(
     normalized = normalize_user_ref(user)
     if authorizer is not None:
         await authorizer.require(chat_id, AccessLevel.WRITE)
-    warnings = _check_protected_member(
+    if not dry_run:
+        _check_account_quarantine(rate_gate, account_id)
+    warnings = await _check_protected_member(
         normalized,
         action="demote",
         protected_users=protected_users,
         force=force,
         dry_run=dry_run,
+        backend=backend,
     )
     if dry_run:
         details: dict[str, Any] = {"warnings": warnings} if warnings else {}
@@ -2063,12 +2162,15 @@ async def restrict_member(
     normalized = normalize_user_ref(user)
     if authorizer is not None:
         await authorizer.require(chat_id, AccessLevel.WRITE)
-    warnings = _check_protected_member(
+    if not dry_run:
+        _check_account_quarantine(rate_gate, account_id)
+    warnings = await _check_protected_member(
         normalized,
         action="restrict",
         protected_users=protected_users,
         force=force,
         dry_run=dry_run,
+        backend=backend,
     )
     eff_send_photos = bool(send_media) if send_photos is None else bool(send_photos)
     eff_send_videos = bool(send_media) if send_videos is None else bool(send_videos)
@@ -2190,6 +2292,8 @@ async def unban_member(
     normalized = normalize_user_ref(user)
     if authorizer is not None:
         await authorizer.require(chat_id, AccessLevel.WRITE)
+    if not dry_run:
+        _check_account_quarantine(rate_gate, account_id)
     if dry_run:
         return MemberModerationResult(
             telegram_chat_id=chat_id,
@@ -2248,12 +2352,15 @@ async def set_member_rank(
     normalized = normalize_user_ref(user)
     if authorizer is not None:
         await authorizer.require(chat_id, AccessLevel.WRITE)
-    warnings = _check_protected_member(
+    if not dry_run:
+        _check_account_quarantine(rate_gate, account_id)
+    warnings = await _check_protected_member(
         normalized,
         action="set rank on",
         protected_users=protected_users,
         force=force,
         dry_run=dry_run,
+        backend=backend,
     )
     details: dict[str, Any] = {"rank": rank}
     if warnings:

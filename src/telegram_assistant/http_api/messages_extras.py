@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
+from contextlib import suppress
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from telegram_assistant.access import AccessDenied
+from telegram_assistant.access import AccessDenied, AccessLevel
 from telegram_assistant.entities import AmbiguousEntityError, EntityNotFoundError
 from telegram_assistant.folders import (
     FolderError,
@@ -25,8 +30,10 @@ from telegram_assistant.messages import (
     ScheduleError,
     TelethonMessageExtrasBackend,
     TranscriptionUnavailableError,
+    decode_base64_attachment,
     delete_scheduled_messages,
     list_scheduled_messages,
+    make_url_downloader,
     mark_messages_read,
     resolve_schedule_at,
     send_contact,
@@ -34,6 +41,7 @@ from telegram_assistant.messages import (
     send_poll,
     send_sticker,
     transcribe_audio,
+    validate_file_urls,
 )
 from telegram_assistant.topics import (
     AmbiguousTopicNameError,
@@ -114,6 +122,9 @@ class ContactSendBody(_ChatTarget):
 
 class StickerSendBody(_ChatTarget):
     file: str | None = None
+    file_base64: str | None = None
+    filename: str = "sticker.webp"
+    file_url: str | None = None
     sticker_set: str | None = None
     index: int = 0
     emoji: str | None = None
@@ -123,6 +134,13 @@ class StickerSendBody(_ChatTarget):
     silent: bool = False
     schedule_at: datetime | None = None
     delay_seconds: int | None = None
+
+
+_MAX_STICKER_BASE64_BYTES = 10 * 1024 * 1024
+_STICKER_LOCAL_FILE_ERROR = (
+    "HTTP server-local file paths are not supported; pass file_base64 with "
+    "filename, file_url, or sticker_set"
+)
 
 
 async def _get_extras_backends(request: Request):
@@ -227,6 +245,11 @@ async def run_messages_extras_action(
     request: Request, action: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
     try:
+        if action == "send_sticker" and payload.get("file") is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=_STICKER_LOCAL_FILE_ERROR,
+            )
         backend, folder_backend, topic_backend = await _get_extras_backends(request)
         chat_id, topic_id = await _resolve_target(
             request,
@@ -330,9 +353,73 @@ async def run_messages_extras_action(
             return res.to_dict()
 
         if action == "send_sticker":
+            file_base64 = payload.get("file_base64")
+            file_url = payload.get("file_url")
+            sticker_set = payload.get("sticker_set")
+            has_b64 = file_base64 is not None
+            has_url = file_url is not None
+            has_set = sticker_set is not None and bool(str(sticker_set).strip())
+            if sum([has_b64, has_url, has_set]) != 1:
+                raise ValueError(
+                    "provide exactly one of file_base64, file_url, or sticker_set"
+                )
+            if has_b64:
+                raw_filename = str(payload.get("filename") or "sticker.webp")
+                data = decode_base64_attachment(
+                    filename=raw_filename,
+                    content_b64=str(file_base64),
+                    max_bytes=_MAX_STICKER_BASE64_BYTES,
+                )
+                safe_name = os.path.basename(raw_filename.strip())
+                if safe_name in {"", ".", ".."}:
+                    raise ValueError(f"invalid sticker filename: {raw_filename!r}")
+                with tempfile.TemporaryDirectory(prefix="tg-sticker-") as tmpdir:
+                    dest = Path(tmpdir) / safe_name
+                    dest.write_bytes(data)
+                    res = await send_sticker(
+                        file=str(dest),
+                        sticker_set=None,
+                        index=int(payload.get("index", 0)),
+                        emoji=payload.get("emoji"),
+                        **common,
+                    )
+                return res.to_dict()
+            if has_url:
+                url_str = str(file_url)
+                validate_file_urls([url_str])
+                await authorizer.require(chat_id, AccessLevel.WRITE)
+                downloader = make_url_downloader(
+                    fetcher=getattr(request.app.state, "attachment_fetcher", None)
+                )
+                downloaded_path: str | None = None
+                with tempfile.TemporaryDirectory(prefix="tg-sticker-") as tmpdir:
+                    try:
+                        downloaded_path = await downloader(url_str)
+                        dl_path = Path(downloaded_path)
+                        fallback_name = os.path.basename(
+                            str(payload.get("filename") or "sticker.webp").strip()
+                        )
+                        if fallback_name in {"", ".", ".."}:
+                            fallback_name = "sticker.webp"
+                        target_name = dl_path.name if dl_path.suffix else fallback_name
+                        dest = Path(tmpdir) / target_name
+                        shutil.move(downloaded_path, dest)
+                        downloaded_path = None
+                        res = await send_sticker(
+                            file=str(dest),
+                            sticker_set=None,
+                            index=int(payload.get("index", 0)),
+                            emoji=payload.get("emoji"),
+                            **common,
+                        )
+                    finally:
+                        if downloaded_path is not None:
+                            with suppress(OSError):
+                                os.unlink(downloaded_path)
+                return res.to_dict()
             res = await send_sticker(
-                file=payload.get("file"),
-                sticker_set=payload.get("sticker_set"),
+                file=None,
+                sticker_set=sticker_set,
                 index=int(payload.get("index", 0)),
                 emoji=payload.get("emoji"),
                 **common,

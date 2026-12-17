@@ -301,10 +301,28 @@ async def test_telethon_backend_voice_video_note_spoiler_and_parse_mode(
     assert media.attributes[0].round_message is True
     assert kwargs["video_note"] is True
 
-    # Photo with spoiler + invert_media + parse_mode
+    # Single photo with spoiler (no invert_media): passed as single InputMedia, NOT a list!
     jpg = tmp_path / "pic.jpg"
     jpg.write_bytes(b"\xff\xd8\xff")
     await backend.send_message(
+        chat_id=-1001,
+        text="hidden",
+        files=(str(jpg),),
+        spoiler=True,
+    )
+    _, single_media, kwargs = client.sent_files[-1]
+    assert isinstance(single_media, types.InputMediaUploadedPhoto)
+    assert single_media.spoiler is True
+
+    # Photo with spoiler + invert_media + parse_mode uses SendMediaRequest directly
+    client.next_rpc_result = lambda req: types.Updates(
+        updates=[types.UpdateMessageID(id=303, random_id=req.random_id)],
+        users=[],
+        chats=[],
+        date=datetime.now(UTC),
+        seq=0,
+    )
+    msg_id = await backend.send_message(
         chat_id=-1001,
         text="<b>top</b>",
         files=(str(jpg),),
@@ -312,11 +330,65 @@ async def test_telethon_backend_voice_video_note_spoiler_and_parse_mode(
         invert_media=True,
         parse_mode="html",
     )
-    _, media_list, kwargs = client.sent_files[-1]
-    assert isinstance(media_list[0], types.InputMediaUploadedPhoto)
-    assert media_list[0].spoiler is True
-    assert kwargs["invert_media"] is True
-    assert kwargs["parse_mode"] == "html"
+    assert msg_id == 303
+    send_media_req = client.rpc_calls[-1]
+    assert isinstance(send_media_req, functions.messages.SendMediaRequest)
+    assert isinstance(send_media_req.media, types.InputMediaUploadedPhoto)
+    assert send_media_req.media.spoiler is True
+    assert send_media_req.invert_media is True
+    assert send_media_req.message == "top"
+    assert send_media_req.entities == [types.MessageEntityBold(offset=0, length=3)]
+    assert bytes(send_media_req)  # real Telethon 1.46 TL serialization
+
+    # Album with spoiler + invert_media uses UploadMediaRequest + SendMultiMediaRequest
+    jpg2 = tmp_path / "pic2.jpg"
+    jpg2.write_bytes(b"\xff\xd8\xff\xe0")
+
+    def _album_rpc(req: Any) -> Any:
+        if isinstance(req, functions.messages.UploadMediaRequest):
+            return types.MessageMediaPhoto(
+                photo=types.Photo(
+                    id=500 + len(client.rpc_calls),
+                    access_hash=1,
+                    file_reference=b"ref",
+                    date=datetime.now(UTC),
+                    sizes=[],
+                    dc_id=1,
+                )
+            )
+        if isinstance(req, functions.messages.SendMultiMediaRequest):
+            return types.Updates(
+                updates=[
+                    types.UpdateMessageID(id=400 + i, random_id=item.random_id)
+                    for i, item in enumerate(req.multi_media)
+                ],
+                users=[],
+                chats=[],
+                date=datetime.now(UTC),
+                seq=0,
+            )
+        raise AssertionError(f"unexpected rpc {type(req).__name__}")
+
+    client.next_rpc_result = _album_rpc
+    album_ids = await backend.send_message(
+        chat_id=-1001,
+        text="**album**",
+        files=(str(jpg), str(jpg2)),
+        spoiler=True,
+        invert_media=True,
+        parse_mode="md",
+    )
+    assert album_ids == [400, 401]
+    multi_req = client.rpc_calls[-1]
+    assert isinstance(multi_req, functions.messages.SendMultiMediaRequest)
+    assert multi_req.invert_media is True
+    assert len(multi_req.multi_media) == 2
+    assert all(isinstance(it.media, types.InputMediaPhoto) and it.media.spoiler is True for it in multi_req.multi_media)
+    assert multi_req.multi_media[0].message == "album"
+    assert multi_req.multi_media[0].entities == [types.MessageEntityBold(offset=0, length=5)]
+    assert multi_req.multi_media[1].message == ""
+    assert bytes(multi_req)  # real Telethon 1.46 TL serialization
+    client.next_rpc_result = None
 
     # Force document passes raw path + force_document=True
     mp3 = tmp_path / "track.mp3"

@@ -1,5 +1,8 @@
 """Authenticated account profile and recent-dialog HTTP endpoints."""
 
+import os
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -16,6 +19,15 @@ from telegram_assistant.account_operations import (
 from telegram_assistant.folders import TelethonFolderBackend
 from telegram_assistant.http_api.access import build_authorizer
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.messages import decode_base64_attachment
+
+_PROFILE_PHOTO_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+_PROFILE_VIDEO_EXTENSIONS = frozenset({".mp4"})
+_MAX_PROFILE_PHOTO_BYTES = 10 * 1024 * 1024
+_MAX_PROFILE_VIDEO_BYTES = 20 * 1024 * 1024
+_PROFILE_LOCAL_FILE_ERROR = (
+    "HTTP server-local file paths are not supported; pass file_base64 with filename"
+)
 
 
 class UsernameBody(BaseModel):
@@ -34,7 +46,9 @@ class ProfileUpdateBody(BaseModel):
 
 class ProfilePhotoSetBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    file: str = Field(min_length=1)
+    file: str | None = None
+    file_base64: str | None = None
+    filename: str = "profile_photo.jpg"
     video: bool = False
     video_start_ts: float | None = None
     dry_run: bool = False
@@ -46,11 +60,65 @@ class ProfilePhotoDeleteBody(BaseModel):
     dry_run: bool = False
 
 
+def _decode_profile_photo_payload(
+    *,
+    file_base64: Any,
+    filename: str,
+    video: bool,
+) -> tuple[bytes, str]:
+    clean_name = os.path.basename((filename or "").strip())
+    if not clean_name:
+        raise ValueError("profile photo filename must not be empty")
+    ext = Path(clean_name).suffix.lower()
+    allowed = _PROFILE_VIDEO_EXTENSIONS if video else _PROFILE_PHOTO_EXTENSIONS
+    if ext not in allowed:
+        kind = "profile video" if video else "profile photo"
+        raise ValueError(
+            f"{kind} must use one of extensions {sorted(allowed)}, got {ext or '(none)'}"
+        )
+    if not isinstance(file_base64, str) or not file_base64.strip():
+        raise ValueError("file_base64 must be a non-empty base64 string")
+    max_bytes = _MAX_PROFILE_VIDEO_BYTES if video else _MAX_PROFILE_PHOTO_BYTES
+    data = decode_base64_attachment(
+        filename=clean_name,
+        content_b64=file_base64,
+        max_bytes=max_bytes,
+    )
+    return data, clean_name
+
+
 async def account_action(request: Request, action: str, **kwargs: Any) -> dict:
+    if action == "set_photo" and kwargs.get("file") is not None:
+        raise HTTPException(
+            400,
+            detail={"error": "invalid_request", "message": _PROFILE_LOCAL_FILE_ERROR},
+        )
     manager = request.app.state.session_manager
     if manager is None:
         raise HTTPException(503, detail={"error": "account_unavailable"})
     try:
+        if action == "set_photo":
+            video = bool(kwargs.get("video", False))
+            raw_filename = str(kwargs.get("filename") or "profile_photo.jpg")
+            decoded_bytes, clean_name = _decode_profile_photo_payload(
+                file_base64=kwargs.get("file_base64"),
+                filename=raw_filename,
+                video=video,
+            )
+            client = await manager.get_client()
+            if not await client.is_user_authorized():
+                raise HTTPException(503, detail={"error": "account_unauthorized"})
+            with tempfile.TemporaryDirectory(prefix="tg-profile-photo-") as tmpdir:
+                dest = Path(tmpdir) / clean_name
+                dest.write_bytes(decoded_bytes)
+                result = await set_profile_photo(
+                    client,
+                    str(dest),
+                    video=video,
+                    video_start_ts=kwargs.get("video_start_ts"),
+                    dry_run=bool(kwargs.get("dry_run", False)),
+                )
+            return {**result, "account_id": request.app.state.config.account_id}
         client = await manager.get_client()
         if not await client.is_user_authorized():
             raise HTTPException(503, detail={"error": "account_unauthorized"})
@@ -60,8 +128,6 @@ async def account_action(request: Request, action: str, **kwargs: Any) -> dict:
             result = await set_username(client, **kwargs)
         elif action == "update":
             result = await update_profile(client, **kwargs)
-        elif action == "set_photo":
-            result = await set_profile_photo(client, **kwargs)
         elif action == "delete_photo":
             result = await delete_profile_photo(client, **kwargs)
         else:
@@ -124,6 +190,8 @@ def build_router() -> APIRouter:
             request,
             "set_photo",
             file=body.file,
+            file_base64=body.file_base64,
+            filename=body.filename,
             video=body.video,
             video_start_ts=body.video_start_ts,
             dry_run=body.dry_run,

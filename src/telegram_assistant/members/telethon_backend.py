@@ -24,8 +24,10 @@ from telegram_assistant.members.service import (
     MemberNotPresentError,
     MemberPrivacyError,
     coerce_user_ref,
+    normalize_user_ref,
 )
 from telegram_assistant.telegram_client.errors import (
+    AccountSafetyError,
     classify_account_safety_error,
     translate_rpc_error,
 )
@@ -119,6 +121,7 @@ class TelethonMemberBackend:
         self._client = client
         self._account_id = account_id
         self._peer_flood_quarantine_seconds = int(peer_flood_quarantine_seconds)
+        self._resolved_user_ids: dict[str, int | None] = {}
 
     def _classify(self, exc: Exception) -> Exception:
         return _classify_rpc_error(
@@ -126,6 +129,28 @@ class TelethonMemberBackend:
             account_id=self._account_id,
             quarantine_seconds=self._peer_flood_quarantine_seconds,
         )
+
+    async def resolve_user_id(self, user: str) -> int | None:
+        """Resolve a user reference (``@username``, phone, or numeric id) to a numeric user id."""
+        key = normalize_user_ref(user).value
+        if key in self._resolved_user_ids:
+            return self._resolved_user_ids[key]
+        coerced = coerce_user_ref(user)
+        if isinstance(coerced, int):
+            self._resolved_user_ids[key] = coerced
+            return coerced
+        try:
+            entity = await self._client.get_entity(coerced)
+        except Exception as exc:
+            mapped = self._classify(exc)
+            if isinstance(mapped, (AccountSafetyError, FloodWaitError)):
+                raise mapped from exc
+            self._resolved_user_ids[key] = None
+            return None
+        raw_id = getattr(entity, "id", None)
+        uid = int(raw_id) if raw_id is not None else None
+        self._resolved_user_ids[key] = uid
+        return uid
 
     async def add_member(self, *, chat_id: int, user: str) -> None:
         from telethon.tl.functions.channels import InviteToChannelRequest
