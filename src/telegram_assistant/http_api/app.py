@@ -1176,6 +1176,11 @@ def create_app(
 
             return {"accounts": AccountRegistry(request.app.state.config).list_accounts()}
 
+        @app.get("/accounts/health", dependencies=[BearerAuth])
+        async def accounts_health(request: Request):
+            runtime = request.app.state.account_runtime
+            return {**await runtime.health(include_accounts=True), "version": __version__}
+
 
     if mcp_asgi_app is not None:
         app.mount("/", mcp_asgi_app)

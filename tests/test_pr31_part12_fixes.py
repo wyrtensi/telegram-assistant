@@ -693,3 +693,36 @@ def test_cli_single_member_commands_pass_member_pacer(
         res = runner.invoke(cli_main.app, args)
         assert res.exit_code == 0, f"{key} failed: {res.output}"
         assert isinstance(seen_pacers[key], Pacer), f"{key} did not receive Pacer"
+
+
+def test_accounts_health_requires_bearer_and_includes_accounts(
+    minimal_config_yaml: str,
+    tmp_path: Path,
+) -> None:
+    raw = yaml.safe_load(minimal_config_yaml)
+    raw.setdefault("http", {})["bearer_token"] = "health-secret-token"
+    raw["accounts"] = {
+        "worker": {**raw["telegram"], "session_path": str(tmp_path / "worker.session")},
+    }
+    raw["default_account"] = "worker"
+    cfg = load_config_from_text(yaml.safe_dump(raw))
+    app = create_app(cfg, database_path=tmp_path / "health.db")
+
+    from fastapi.testclient import TestClient
+
+    with TestClient(app) as client:
+        public_res = client.get("/health")
+        assert public_res.status_code == 200
+        assert "accounts" not in public_res.json()
+
+        unauth_res = client.get("/accounts/health")
+        assert unauth_res.status_code == 401
+
+        auth_res = client.get(
+            "/accounts/health",
+            headers={"Authorization": "Bearer health-secret-token"},
+        )
+        assert auth_res.status_code == 200
+        body = auth_res.json()
+        assert "accounts" in body
+        assert "worker" in body["accounts"]

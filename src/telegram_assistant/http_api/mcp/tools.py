@@ -829,6 +829,9 @@ async def _resolve_message_send(
             )
         folder_backend = _message_folder_backend_or_503(request)  # type: ignore[arg-type]
         authorizer = build_authorizer(request, folder_backend=folder_backend)  # type: ignore[arg-type]
+        cfg_for_gate = getattr(request.app.state, "config", None)
+        rate_gate = getattr(request.app.state, "rate_gate_store", None)
+        account_id = getattr(cfg_for_gate, "account_id", None) if cfg_for_gate is not None else None
         result = await mass_send_message(
             message_backend=backend,
             topic_backend=topic_backend,
@@ -843,6 +846,8 @@ async def _resolve_message_send(
             ),
             authorizer=authorizer,
             sent_registry=sent_message_registry(request),  # type: ignore[arg-type]
+            rate_gate=rate_gate,
+            account_id=account_id,
         )
         payload = result.to_dict()
         payload["mode"] = "mass"
@@ -955,6 +960,10 @@ async def _resolve_message_send(
         authorizer=authorizer,
         sent_registry=sent_message_registry(request),  # type: ignore[arg-type]
         downloader=make_url_downloader() if file_urls else None,
+        rate_gate=getattr(request.app.state, "rate_gate_store", None),
+        account_id=(
+            getattr(getattr(request.app.state, "config", None), "account_id", None)
+        ),
     )
     payload = result.to_dict()
     payload["operation_id"] = op.id
@@ -2182,6 +2191,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     topic_name=topic_name or "",
                 )
             )
+            cfg_for_gate = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(cfg_for_gate, "account_id", None) if cfg_for_gate is not None else None
             result, op = await close_topic(
                 backend=backend,
                 store=store,
@@ -2190,6 +2202,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     telegram_topic_id=effective_topic_id,
                     reason=body.reason,
                 ),
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -2248,6 +2262,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     topic_name=topic_name or "",
                 )
             )
+            cfg_for_gate = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(cfg_for_gate, "account_id", None) if cfg_for_gate is not None else None
             result, op = await open_topic(
                 backend=backend,
                 store=store,
@@ -2256,6 +2273,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     telegram_topic_id=effective_topic_id,
                     reason=body.reason,
                 ),
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id

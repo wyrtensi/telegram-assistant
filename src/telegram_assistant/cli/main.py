@@ -4310,6 +4310,24 @@ def members_bulk_remove(
     async def _run() -> dict[str, object]:
         try:
             member_backend, folder_backend = await open_backends()
+            if not force and protected:
+                from telegram_assistant.members.service import (
+                    ProtectedAccountError,
+                    check_protected_member,
+                )
+
+                for raw, _ in normalized_inputs:
+                    try:
+                        await check_protected_member(
+                            raw,
+                            protected,
+                            force=False,
+                            action="remove",
+                            backend=member_backend,
+                        )
+                    except ProtectedAccountError as exc:
+                        typer.echo(str(exc), err=True)
+                        raise typer.Exit(code=2) from exc
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
                 config=config,
