@@ -23,6 +23,10 @@ from typing import TYPE_CHECKING, Any
 from telegram_assistant.messages import media_probe
 from telegram_assistant.messages.service import RecentMessage
 from telegram_assistant.observability.logging import get_logger
+from telegram_assistant.telegram_client.entities import (
+    call_with_chat_peer_fallback,
+    resolve_chat_input_entity,
+)
 from telegram_assistant.telegram_client.errors import (
     classify_account_safety_error,
     translate_rpc_error,
@@ -149,7 +153,7 @@ class TelethonMessageReadBackend:
         self, *, chat_id: int, limit: int = 5
     ) -> list[RecentMessage]:
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             out: list[RecentMessage] = []
             async for msg in self._client.iter_messages(channel, limit=limit):
                 sender = getattr(msg, "sender", None)
@@ -679,10 +683,14 @@ class TelethonMessageBackend:
                     prepared_files = (await self._prepare_spoiler_files(files))[0]
                 else:
                     prepared_files = await self._prepare_plain_files(files)
-                sent = await self._client.send_file(
+                sent = await call_with_chat_peer_fallback(
+                    self._client,
                     chat_id,
-                    prepared_files,
-                    **kwargs,
+                    lambda target: self._client.send_file(
+                        target,
+                        prepared_files,
+                        **kwargs,
+                    ),
                 )
             else:
                 kwargs = {}
@@ -696,7 +704,11 @@ class TelethonMessageBackend:
                     kwargs["silent"] = True
                 if link_preview is False:
                     kwargs["link_preview"] = False
-                sent = await self._client.send_message(chat_id, text, **kwargs)
+                sent = await call_with_chat_peer_fallback(
+                    self._client,
+                    chat_id,
+                    lambda target: self._client.send_message(target, text, **kwargs),
+                )
         except Exception as exc:
             raise translate_rpc_error(exc) from exc
         finally:
@@ -842,7 +854,7 @@ class TelethonMessageBackend:
         from telethon import utils
         from telethon.tl import functions, types
 
-        peer = await self._client.get_input_entity(chat_id)
+        peer = await resolve_chat_input_entity(self._client, chat_id)
         caption_text, msg_entities = await self._parse_caption(text, parse_mode)
 
         reply_to_obj: Any = None
@@ -1275,7 +1287,7 @@ class TelethonMessageBackend:
             kwargs["silent"] = True
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
             raise translate_rpc_error(exc) from exc
 
@@ -1340,7 +1352,7 @@ class TelethonDeleteBackend:
     ) -> int:
         message_ids = tuple(message_ids)
         try:
-            entity = await self._client.get_input_entity(chat_id)
+            entity = await resolve_chat_input_entity(self._client, chat_id)
             await self._client.delete_messages(
                 entity, list(message_ids), revoke=revoke
             )
@@ -1378,7 +1390,7 @@ class TelethonEditBackend:
         from telegram_assistant.messages.editing import MessageEditRejected
 
         try:
-            entity = await self._client.get_input_entity(chat_id)
+            entity = await resolve_chat_input_entity(self._client, chat_id)
             await self._client.edit_message(entity, message_id, text)
         except Exception as exc:
             reason = _EDIT_REJECTION_REASONS.get(type(exc).__name__)
@@ -1408,7 +1420,7 @@ class TelethonReactionBackend:
 
         reaction = [ReactionEmoji(emoticon=emoji)] if emoji is not None else []
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             await self._client(
                 SendReactionRequest(
                     peer=peer,
@@ -1437,7 +1449,7 @@ class TelethonPinBackend:
         self, *, chat_id: int, message_id: int, silent: bool, pm_oneside: bool
     ) -> None:
         try:
-            entity = await self._client.get_input_entity(chat_id)
+            entity = await resolve_chat_input_entity(self._client, chat_id)
             await self._client.pin_message(
                 entity,
                 message_id,
@@ -1451,7 +1463,7 @@ class TelethonPinBackend:
         self, *, chat_id: int, message_id: int | None
     ) -> None:
         try:
-            entity = await self._client.get_input_entity(chat_id)
+            entity = await resolve_chat_input_entity(self._client, chat_id)
             await self._client.unpin_message(entity, message_id)
         except Exception as exc:
             raise translate_rpc_error(exc) from exc
@@ -1472,7 +1484,7 @@ class TelethonMediaDownloadBackend:
         self._client = client
 
     async def _get_message(self, chat_id: int, message_id: int) -> Any:
-        entity = await self._client.get_input_entity(chat_id)
+        entity = await resolve_chat_input_entity(self._client, chat_id)
         return await self._client.get_messages(entity, ids=message_id)
 
     async def probe_media(
@@ -1674,7 +1686,7 @@ class TelethonSearchBackend:
         max_date = to_date + timedelta(seconds=1) if to_date is not None else None
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             from_peer = (
                 await self._client.get_input_entity(from_user)
                 if from_user is not None
@@ -1837,8 +1849,8 @@ class TelethonForwardBackend:
         message_ids: tuple[int, ...],
     ) -> list[int]:
         try:
-            from_peer = await self._client.get_input_entity(from_chat_id)
-            to_peer = await self._client.get_input_entity(to_chat_id)
+            from_peer = await resolve_chat_input_entity(self._client, from_chat_id)
+            to_peer = await resolve_chat_input_entity(self._client, to_chat_id)
             sent = await self._client.forward_messages(
                 to_peer,
                 list(message_ids),

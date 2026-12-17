@@ -11,6 +11,7 @@ from telegram_assistant.access import AccessDenied, AccessLevel
 from telegram_assistant.folders import (
     AmbiguousChatNameError,
     ChatNotFoundError,
+    EmptyFolderError,
     FolderBackend,
     FolderIdMismatchError,
     FolderNotFoundError,
@@ -70,6 +71,8 @@ def _backend_or_503(request: Request) -> FolderBackend:
 def _translate_folder_error(exc: Exception) -> HTTPException:
     if isinstance(exc, FolderNotFoundError):
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    if isinstance(exc, EmptyFolderError):
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     if isinstance(exc, FolderIdMismatchError):
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     if isinstance(exc, AmbiguousChatNameError):

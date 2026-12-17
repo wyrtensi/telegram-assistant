@@ -85,6 +85,7 @@ class PacedFloodWaitError(FloodWaitError):
         retry_at: float | None = None,
         attempts: int = 0,
         scope: str | None = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(seconds)
         self.retry_after_seconds = max(
@@ -98,16 +99,18 @@ class PacedFloodWaitError(FloodWaitError):
         )
         self.attempts = int(attempts)
         self.scope = scope
-        if self.attempts:
-            reason = (
+        if reason is not None:
+            resolved_reason = reason
+        elif self.attempts:
+            resolved_reason = (
                 f"FLOOD_WAIT {self.seconds:.0f}s not absorbed after "
                 f"{self.attempts} attempt(s)"
             )
         else:
             # Raised before the op ran: the shared gate is still blocked from an
             # earlier FLOOD_WAIT, longer than we are willing to wait inline.
-            reason = "pacing gate is blocked by an earlier FLOOD_WAIT"
-        self.args = (f"{reason}; retry after {self.retry_after_seconds:.0f}s",)
+            resolved_reason = "pacing gate is blocked by an earlier FLOOD_WAIT"
+        self.args = (f"{resolved_reason}; retry after {self.retry_after_seconds:.0f}s",)
 
 
 class Pacer:
@@ -291,6 +294,10 @@ class Pacer:
                 retry_at=self._clock() + wait,
                 attempts=attempts,
                 scope=key,
+                reason=(
+                    f"pacing gate cooldown exceeds max inline wait "
+                    f"({self._max_inline_wait:.0f}s)"
+                ),
             )
         if wait > cap:
             # The gate is far in the future — typically a FLOOD_WAIT another

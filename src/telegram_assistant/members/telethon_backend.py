@@ -26,6 +26,7 @@ from telegram_assistant.members.service import (
     coerce_user_ref,
     normalize_user_ref,
 )
+from telegram_assistant.telegram_client.entities import resolve_chat_input_entity
 from telegram_assistant.telegram_client.errors import (
     AccountSafetyError,
     classify_account_safety_error,
@@ -157,7 +158,7 @@ class TelethonMemberBackend:
         from telethon.tl.functions.messages import AddChatUserRequest
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
             if type(channel).__name__ == "InputPeerChat":
                 result = await self._client(
@@ -206,7 +207,7 @@ class TelethonMemberBackend:
         from telethon.tl.types import ChatAdminRights
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
             raise self._classify(exc) from exc
@@ -271,7 +272,7 @@ class TelethonMemberBackend:
         from telethon.tl.types import ChatAdminRights
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
             raise self._classify(exc) from exc
@@ -367,7 +368,7 @@ class TelethonMemberBackend:
         from telethon.tl.types import ChatBannedRights
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             if type(channel).__name__ == "InputPeerChat":
                 raise BasicGroupUnsupportedError(
                     "Telegram basic groups do not support per-user restrict/unban; "
@@ -437,7 +438,7 @@ class TelethonMemberBackend:
         from telethon.tl.types import ChatBannedRights
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
             raise self._classify(exc) from exc
@@ -479,7 +480,7 @@ class TelethonMemberBackend:
         from telethon.tl.types import ChatBannedRights
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             if type(channel).__name__ == "InputPeerChat":
                 raise BasicGroupUnsupportedError(
                     "Telegram basic groups do not support per-user restrict/unban; "
@@ -504,7 +505,7 @@ class TelethonMemberBackend:
         from telethon.tl.functions.messages import EditChatParticipantRankRequest
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             participant = await self._client.get_input_entity(coerce_user_ref(user))
             await self._client(
                 EditChatParticipantRankRequest(
@@ -520,7 +521,7 @@ class TelethonMemberBackend:
         from telethon.tl.functions.messages import ExportChatInviteRequest
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             result = await self._client(ExportChatInviteRequest(peer=channel))
         except Exception as exc:
             raise self._classify(exc) from exc
@@ -719,7 +720,7 @@ class TelethonMemberListBackend:
 
     async def _input_peer(self, chat_id: int) -> Any:
         try:
-            return await self._client.get_input_entity(chat_id)
+            return await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
             raise _classify_rpc_error(exc) from exc
 

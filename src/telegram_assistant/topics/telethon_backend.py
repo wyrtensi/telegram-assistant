@@ -11,6 +11,10 @@ import secrets
 from collections.abc import Sequence
 from typing import Any
 
+from telegram_assistant.telegram_client.entities import (
+    call_with_chat_peer_fallback,
+    resolve_chat_input_entity,
+)
 from telegram_assistant.telegram_client.errors import (
     is_topic_not_modified,
     translate_rpc_error,
@@ -77,7 +81,7 @@ class TelethonTopicBackend:
         # only recognises after `translate_flood_wait`.
         try:
             request_cls = _import_forum_request("CreateForumTopicRequest")
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             kwargs: dict[str, Any] = {**_peer_kwarg(request_cls, peer), "title": name}
             params = inspect.signature(request_cls).parameters
             if "random_id" in params:
@@ -96,7 +100,11 @@ class TelethonTopicBackend:
         if topic_id is not None:
             kwargs["reply_to"] = topic_id
         try:
-            sent = await self._client.send_message(chat_id, text, **kwargs)
+            sent = await call_with_chat_peer_fallback(
+                self._client,
+                chat_id,
+                lambda target: self._client.send_message(target, text, **kwargs),
+            )
         except Exception as exc:
             raise translate_rpc_error(exc) from exc
         return int(getattr(sent, "id", 0))
@@ -108,7 +116,7 @@ class TelethonTopicBackend:
         # cleanup never touches messages from sibling topics. Telethon's
         # ``reply_to`` filter on ``iter_messages`` selects a single topic thread.
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             kwargs: dict[str, Any] = {"limit": limit}
             if topic_id is not None:
                 kwargs["reply_to"] = topic_id
@@ -138,7 +146,7 @@ class TelethonTopicBackend:
         if not ids:
             return
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             await self._client.delete_messages(channel, ids)
         except Exception as exc:
             raise translate_rpc_error(exc) from exc
@@ -153,7 +161,7 @@ class TelethonTopicBackend:
     ) -> None:
         try:
             request_cls = _import_forum_request("EditForumTopicRequest")
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             params = inspect.signature(request_cls).parameters
             has_var_kw = any(
                 p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
@@ -240,7 +248,7 @@ class TelethonTopicBackend:
     ) -> list[TopicSummary]:
         try:
             request_cls = _import_forum_request("GetForumTopicsRequest")
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
             raise translate_rpc_error(exc) from exc
         params = inspect.signature(request_cls).parameters
@@ -349,7 +357,7 @@ class TelethonTopicBackend:
     async def pin_topic(self, *, chat_id: int, topic_id: int, pinned: bool) -> None:
         try:
             request_cls = _import_forum_request("UpdatePinnedForumTopicRequest")
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             kwargs: dict[str, Any] = {
                 **_peer_kwarg(request_cls, peer),
                 "topic_id": topic_id,
@@ -364,7 +372,7 @@ class TelethonTopicBackend:
     async def delete_topic(self, *, chat_id: int, topic_id: int) -> None:
         try:
             request_cls = _import_forum_request("DeleteTopicHistoryRequest")
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             kwargs: dict[str, Any] = {
                 **_peer_kwarg(request_cls, peer),
                 "top_msg_id": topic_id,

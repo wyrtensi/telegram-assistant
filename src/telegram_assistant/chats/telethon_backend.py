@@ -22,6 +22,7 @@ from telegram_assistant.chats.service import (
     ChatInfo,
 )
 from telegram_assistant.members.service import BasicGroupUnsupportedError
+from telegram_assistant.telegram_client.entities import resolve_chat_input_entity
 from telegram_assistant.telegram_client.errors import translate_rpc_error
 from telegram_assistant.telegram_client.rights import build_rights
 
@@ -238,7 +239,7 @@ class TelethonChatInspectBackend:
 
     async def inspect_chat(self, *, chat_id: int, raw: bool) -> ChatInfo:
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
             # Same shape as the two GetFull* branches below: re-raise the
             # original untouched when there is nothing to translate.
@@ -483,7 +484,7 @@ class TelethonChatTtlBackend:
 
     async def _peer(self, chat_id: int) -> tuple[Any, str]:
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
             translated = translate_rpc_error(exc)
             if translated is not exc:
@@ -614,7 +615,7 @@ class TelethonChatManageBackend:
 
     async def _peer(self, chat_id: int) -> Any:
         try:
-            return await self._client.get_input_entity(chat_id)
+            return await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
             self._raise_translated(exc)
 

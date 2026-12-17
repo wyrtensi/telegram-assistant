@@ -33,6 +33,10 @@ class ChatNotFoundError(FolderError):
     """No chat with the requested name exists inside the folder."""
 
 
+class EmptyFolderError(FolderError):
+    """Raised when removing a chat would leave a custom folder empty."""
+
+
 class AmbiguousChatNameError(FolderError):
     """More than one chat in the folder shares the requested name."""
 

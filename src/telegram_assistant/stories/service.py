@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 from telegram_assistant.access import AccessLevel, Authorizer
 from telegram_assistant.messages import media_probe
+from telegram_assistant.telegram_client.entities import resolve_chat_input_entity
 from telegram_assistant.telegram_client.errors import translate_flood_wait
 
 VALID_STORY_PRIVACY: tuple[str, ...] = ("all", "contacts", "close_friends")
@@ -226,7 +227,7 @@ class TelethonStoriesBackend:
 
         if peer_id is None:
             return types.InputPeerSelf()
-        return await self._client.get_input_entity(peer_id)
+        return await resolve_chat_input_entity(self._client, peer_id)
 
     async def list_stories(self, *, peer_id: int | None = None) -> list[StoryItem]:
         from telethon.tl import functions

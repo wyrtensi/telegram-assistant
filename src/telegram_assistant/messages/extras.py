@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from telegram_assistant.access import AccessLevel, Authorizer
+from telegram_assistant.telegram_client.entities import (
+    call_with_chat_peer_fallback,
+    resolve_chat_input_entity,
+)
 from telegram_assistant.telegram_client.errors import translate_flood_wait
 
 
@@ -532,7 +536,7 @@ class TelethonMessageExtrasBackend:
         from telethon.tl import functions
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             res = await self._client(
                 functions.messages.TranscribeAudioRequest(peer=peer, msg_id=message_id)
             )
@@ -564,7 +568,7 @@ class TelethonMessageExtrasBackend:
         from telethon.tl import functions
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             res = await self._client(
                 functions.messages.GetScheduledHistoryRequest(peer=peer, hash=0)
             )
@@ -597,7 +601,7 @@ class TelethonMessageExtrasBackend:
         from telethon.tl import functions
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             await self._client(
                 functions.messages.DeleteScheduledMessagesRequest(
                     peer=peer, id=list(message_ids)
@@ -619,7 +623,7 @@ class TelethonMessageExtrasBackend:
         from telethon.tl import functions
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             if topic_id is not None:
                 await self._client(
                     functions.messages.ReadDiscussionRequest(
@@ -660,7 +664,11 @@ class TelethonMessageExtrasBackend:
         if schedule_at is not None:
             kwargs["schedule"] = schedule_at
         try:
-            sent = await self._client.send_file(chat_id, media, **kwargs)
+            sent = await call_with_chat_peer_fallback(
+                self._client,
+                chat_id,
+                lambda target: self._client.send_file(target, media, **kwargs),
+            )
         except Exception as exc:
             raise translate_flood_wait(exc) from exc
         return int(getattr(sent, "id", 0))

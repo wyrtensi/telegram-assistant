@@ -17,10 +17,32 @@ from telegram_assistant.invites.service import (
     JoinRequestInfo,
 )
 from telegram_assistant.members.service import coerce_user_ref
+from telegram_assistant.telegram_client.entities import resolve_chat_input_entity
 from telegram_assistant.telegram_client.errors import (
     classify_account_safety_error,
     translate_rpc_error,
 )
+
+_INVITE_HASH_ERROR_NAMES = frozenset(
+    {
+        "InviteHashExpiredError",
+        "InviteHashInvalidError",
+        "InviteHashEmptyError",
+    }
+)
+_INVITE_HASH_ERROR_MARKERS = (
+    "INVITE_HASH_EXPIRED",
+    "INVITE_HASH_INVALID",
+    "INVITE_HASH_EMPTY",
+)
+
+
+def _is_invite_hash_error(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    if name in _INVITE_HASH_ERROR_NAMES:
+        return True
+    upper = str(exc).upper()
+    return any(marker in upper for marker in _INVITE_HASH_ERROR_MARKERS)
 
 
 def _raise_translated(exc: Exception) -> None:
@@ -30,6 +52,8 @@ def _raise_translated(exc: Exception) -> None:
     translated = translate_rpc_error(exc)
     if translated is not exc:
         raise translated from exc
+    if _is_invite_hash_error(exc):
+        raise ValueError(f"invite link is invalid or expired: {exc}") from exc
     raise exc
 
 
@@ -118,7 +142,7 @@ class TelethonInviteBackend:
         from telethon.tl import functions
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             result = await self._client(
                 functions.messages.ExportChatInviteRequest(
                     peer=peer,
@@ -148,7 +172,7 @@ class TelethonInviteBackend:
             raise ValueError("admin_ref and all_admins are mutually exclusive")
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             admin_inputs = await self._resolve_admin_inputs(
                 peer=peer,
                 admin_ref=admin_ref,
@@ -299,7 +323,7 @@ class TelethonInviteBackend:
                 return inv
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             kind = type(peer).__name__
             full_res: Any = None
             if kind == "InputPeerChannel":
@@ -335,7 +359,7 @@ class TelethonInviteBackend:
         from telethon.tl import functions
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             result = await self._client(
                 functions.messages.EditExportedChatInviteRequest(
                     peer=peer,
@@ -360,7 +384,7 @@ class TelethonInviteBackend:
         from telethon.tl import functions
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             result = await self._client(
                 functions.messages.EditExportedChatInviteRequest(
                     peer=peer,
@@ -398,7 +422,7 @@ class TelethonInviteBackend:
         from telethon.tl import functions, types
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             admin_id = (
                 types.InputUserSelf()
                 if admin_ref is None
@@ -544,7 +568,7 @@ class TelethonInviteBackend:
             raise ValueError("limit must be a positive integer")
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             collected: list[Any] = []
             seen_users: set[int] = set()
             offset_date: datetime | None = None
@@ -655,12 +679,31 @@ class TelethonInviteBackend:
         link: str | None = None,
         limit: int = 50,
     ) -> list[InviteImporterInfo]:
-        return await self._fetch_invite_importers(
-            chat_id=chat_id,
-            requested=False,
-            link=link,
-            limit=limit,
-        )
+        try:
+            return await self._fetch_invite_importers(
+                chat_id=chat_id,
+                requested=False,
+                link=link,
+                limit=limit,
+            )
+        except ValueError as exc:
+            if link is None and (
+                _is_invite_hash_error(exc.__cause__ or exc)
+                or "invite link is invalid or expired" in str(exc)
+            ):
+                primary = await self.get_primary_invite_link(chat_id=chat_id)
+                if primary is not None and primary.link:
+                    return await self._fetch_invite_importers(
+                        chat_id=chat_id,
+                        requested=False,
+                        link=primary.link,
+                        limit=limit,
+                    )
+                raise ValueError(
+                    "link is required to list invite importers when the chat has "
+                    "no active primary invite link"
+                ) from exc
+            raise
 
     async def handle_join_request(
         self,
@@ -672,7 +715,7 @@ class TelethonInviteBackend:
         from telethon.tl import functions
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             user_peer = await self._client.get_input_entity(_coerce_ref(user_ref))
             await self._client(
                 functions.messages.HideChatJoinRequestRequest(
@@ -701,7 +744,7 @@ class TelethonInviteBackend:
         from telethon.tl import functions
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             await self._client(
                 functions.messages.HideAllChatJoinRequestsRequest(
                     peer=peer,

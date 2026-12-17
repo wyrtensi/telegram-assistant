@@ -17,6 +17,10 @@ from telegram_assistant.members.service import (
     MemberPrivacyError,
     coerce_user_ref,
 )
+from telegram_assistant.telegram_client.entities import (
+    call_with_chat_peer_fallback,
+    resolve_chat_input_entity,
+)
 from telegram_assistant.telegram_client.errors import (
     classify_account_safety_error,
     translate_rpc_error,
@@ -116,7 +120,7 @@ class TelethonBotBackend:
 
         ref = coerce_user_ref(str(bot_ref))
         try:
-            chat_peer = await self._client.get_input_entity(chat_id)
+            chat_peer = await resolve_chat_input_entity(self._client, chat_id)
             bot_peer = await self._client.get_input_entity(ref)
             if start_param is not None and start_param != "":
                 await self._client(
@@ -178,7 +182,7 @@ class TelethonBotBackend:
         from telethon.tl.types import ChatAdminRights
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
             raise self._translate_error(exc) from exc
@@ -243,7 +247,11 @@ class TelethonBotBackend:
         if topic_id is not None:
             kwargs["reply_to"] = topic_id
         try:
-            sent = await self._client.send_message(chat_id, text, **kwargs)
+            sent = await call_with_chat_peer_fallback(
+                self._client,
+                chat_id,
+                lambda target: self._client.send_message(target, text, **kwargs),
+            )
         except Exception as exc:
             raise self._translate_error(exc) from exc
         return int(getattr(sent, "id", 0))
@@ -256,7 +264,7 @@ class TelethonBotBackend:
         topic_id: int | None = None,
     ) -> list[dict[str, Any]]:
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             kwargs: dict[str, Any] = {"limit": limit}
             if topic_id is not None:
                 kwargs["reply_to"] = topic_id
@@ -299,7 +307,7 @@ class TelethonBotBackend:
         if not ids:
             return
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             await self._client.delete_messages(channel, ids)
         except Exception as exc:
             raise self._translate_error(exc) from exc

@@ -18,6 +18,10 @@ from telegram_assistant.members.service import (
     coerce_user_ref,
 )
 from telegram_assistant.messages.pacing import SleepFn, sleep_step
+from telegram_assistant.telegram_client.entities import (
+    call_with_chat_peer_fallback,
+    resolve_chat_input_entity,
+)
 from telegram_assistant.telegram_client.errors import (
     classify_account_safety_error,
     translate_flood_wait,
@@ -108,7 +112,7 @@ class TelethonGroupBackend:
     async def enable_forum(self, *, chat_id: int) -> None:
         """Enable forum topics on an already-created supergroup."""
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
             raise self._translate_error(exc) from exc
         await self._toggle_forum(channel)
@@ -155,7 +159,7 @@ class TelethonGroupBackend:
         from telethon.tl.functions.messages import AddChatUserRequest
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
             if type(channel).__name__ == "InputPeerChat":
                 result = await self._client(
@@ -240,7 +244,7 @@ class TelethonGroupBackend:
         from telethon.tl.types import ChatAdminRights
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
             raise self._translate_error(exc) from exc
@@ -305,7 +309,7 @@ class TelethonGroupBackend:
         from telethon.tl.types import ChatAdminRights
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
             raise self._translate_error(exc) from exc
@@ -361,7 +365,7 @@ class TelethonGroupBackend:
         from telethon.tl.functions.messages import ExportChatInviteRequest
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             result = await self._client(ExportChatInviteRequest(peer=channel))
         except Exception as exc:
             raise self._translate_error(exc) from exc
@@ -374,7 +378,11 @@ class TelethonGroupBackend:
 
     async def send_message(self, *, chat_id: int, text: str) -> int:
         try:
-            sent = await self._client.send_message(chat_id, text)
+            sent = await call_with_chat_peer_fallback(
+                self._client,
+                chat_id,
+                lambda target: self._client.send_message(target, text),
+            )
         except Exception as exc:
             raise self._translate_error(exc) from exc
         message_id = getattr(sent, "id", 0)
@@ -384,7 +392,7 @@ class TelethonGroupBackend:
         from telethon.tl.functions.channels import ToggleForumRequest
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
             raise self._translate_error(exc) from exc
         # The constructor drifts across layers: `tabs` is absent before forum
@@ -424,7 +432,7 @@ class TelethonGroupBackend:
         from telethon.tl.functions.messages import EditChatTitleRequest
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             if type(channel).__name__ == "InputPeerChat":
                 await self._client(
                     EditChatTitleRequest(chat_id=channel.chat_id, title=title)
@@ -449,7 +457,7 @@ class TelethonGroupBackend:
         from telethon.tl.types import ChatBannedRights
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             if type(channel).__name__ == "InputPeerChat":
                 fetched = await self._client(
                     GetFullChatRequest(chat_id=channel.chat_id)
@@ -532,7 +540,7 @@ class TelethonGroupBackend:
         self, *, chat_id: int, limit: int
     ) -> list[dict[str, Any]]:
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             out: list[dict[str, Any]] = []
             async for msg in self._client.iter_messages(channel, limit=limit):
                 sender = getattr(msg, "sender", None)
@@ -569,7 +577,7 @@ class TelethonGroupBackend:
         if not ids:
             return
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             await self._client.delete_messages(channel, ids)
         except Exception as exc:
             raise self._translate_error(exc) from exc
@@ -594,7 +602,7 @@ class TelethonGroupBackend:
         from telethon.tl.functions.messages import GetFullChatRequest
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             if type(channel).__name__ == "InputPeerChat":
                 await self._client(GetFullChatRequest(chat_id=channel.chat_id))
             else:
@@ -629,7 +637,7 @@ class TelethonGroupBackend:
         from telethon.tl.functions.channels import GetFullChannelRequest
 
         try:
-            channel = await self._client.get_input_entity(chat_id)
+            channel = await resolve_chat_input_entity(self._client, chat_id)
             full = await self._client(GetFullChannelRequest(channel=channel))
         except Exception as exc:
             raise self._translate_error(exc) from exc
