@@ -710,3 +710,12 @@ async def test_account_identities_cache_and_child_app_propagation(
         assert child_app.state.extra_protected_accounts == sibling_set
     finally:
         await app.state.account_runtime.disconnect()
+
+    from telegram_assistant.cli import main as cli_main
+    from telegram_assistant.members.service import protected_user_set
+
+    raw_single = dict(raw)
+    raw_single["accounts"] = {}
+    single_view_cfg = load_config_from_text(yaml.safe_dump(raw_single))
+    cli_set = cli_main._cli_protected_users(single_view_cfg, cfg_path, protected_user_set)
+    assert {"@creatorcfg", "10001", "@siblingadmin", "@siblingmember"} <= cli_set

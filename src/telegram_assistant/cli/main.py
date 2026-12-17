@@ -229,6 +229,38 @@ def _cli_member_pacer(config):
     )
 
 
+def _cli_protected_users(
+    config: AppConfig,
+    config_path: Path | None,
+    protected_user_set_fn,
+) -> frozenset[str]:
+    """Compute protected user set including sibling accounts across CLI commands."""
+    from telegram_assistant.plugins import build_registry
+    from telegram_assistant.telegram_client.accounts import (
+        collect_sibling_protected_accounts,
+    )
+
+    cfg_for_siblings = config
+    if not getattr(config, "accounts", None):
+        try:
+            cfg_for_siblings = load_config(config_path)
+        except Exception:
+            cfg_for_siblings = config
+    try:
+        db_path = default_database_path(config)
+    except Exception:
+        db_path = None
+    try:
+        extra = collect_sibling_protected_accounts(cfg_for_siblings, db_path)
+    except Exception:
+        extra = frozenset()
+    return protected_user_set_fn(
+        config=config.telegram,
+        plugins=build_registry(config),
+        extra_protected=extra,
+    )
+
+
 def _effective_config(config_path: Path | None) -> AppConfig:
     role, request_id = _role_selection.get()
     if role is None and request_id is None:
@@ -4148,7 +4180,6 @@ def members_bulk_remove(
         protected_user_set,
     )
     from telegram_assistant.members.service import VALID_REMOVE_MODES
-    from telegram_assistant.plugins import build_registry
     from telegram_assistant.worker.queue import WorkerQueue
 
     if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
@@ -4190,9 +4221,7 @@ def members_bulk_remove(
         raise typer.Exit(code=2)
 
     config, manager, store, open_backends = _build_member_backends(config_path)
-    protected = protected_user_set(
-        config=config.telegram, plugins=build_registry(config)
-    )
+    protected = _cli_protected_users(config, config_path, protected_user_set)
     try:
         normalized_inputs = [
             (raw, normalize_user_ref(raw)) for raw in raw_users
@@ -4591,7 +4620,6 @@ def members_demote(
     from telegram_assistant.folders import FolderError
     from telegram_assistant.members import protected_user_set
     from telegram_assistant.members.service import demote_member
-    from telegram_assistant.plugins import build_registry
 
     if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
         typer.echo(
@@ -4601,9 +4629,7 @@ def members_demote(
         raise typer.Exit(code=2)
 
     config, manager, _store, open_backends = _build_member_backends(config_path)
-    protected = protected_user_set(
-        config=config.telegram, plugins=build_registry(config)
-    )
+    protected = _cli_protected_users(config, config_path, protected_user_set)
     if chat_name is not None:
         resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
         effective_folder_id = folder_id if folder_id is not None else default_fid
@@ -4702,7 +4728,6 @@ def members_restrict(
     from telegram_assistant.folders import FolderError
     from telegram_assistant.members import protected_user_set
     from telegram_assistant.members.service import restrict_member
-    from telegram_assistant.plugins import build_registry
 
     if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
         typer.echo(
@@ -4724,9 +4749,7 @@ def members_restrict(
                 raise typer.Exit(code=2) from exc
 
     config, manager, _store, open_backends = _build_member_backends(config_path)
-    protected = protected_user_set(
-        config=config.telegram, plugins=build_registry(config)
-    )
+    protected = _cli_protected_users(config, config_path, protected_user_set)
     if chat_name is not None:
         resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
         effective_folder_id = folder_id if folder_id is not None else default_fid
@@ -5010,7 +5033,6 @@ def members_set_rank(
     """Set or clear a custom participant rank/title (EditChatParticipantRankRequest, WRITE-gated)."""
     from telegram_assistant.folders import FolderError
     from telegram_assistant.members import protected_user_set, set_member_rank
-    from telegram_assistant.plugins import build_registry
 
     if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
         typer.echo(
@@ -5020,9 +5042,7 @@ def members_set_rank(
         raise typer.Exit(code=2)
 
     config, manager, _store, open_backends = _build_member_backends(config_path)
-    protected = protected_user_set(
-        config=config.telegram, plugins=build_registry(config)
-    )
+    protected = _cli_protected_users(config, config_path, protected_user_set)
     if chat_name is not None:
         resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
         effective_folder_id = folder_id if folder_id is not None else default_fid
