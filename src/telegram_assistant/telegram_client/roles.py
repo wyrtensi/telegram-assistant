@@ -8,8 +8,10 @@ from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 from filelock import FileLock
+from pydantic import SecretStr
 
 from telegram_assistant.persistence.schema import connect
 
@@ -28,10 +30,53 @@ def valid_role_request_id(request_id: str) -> bool:
     return _REQUEST_ID.fullmatch(request_id) is not None
 
 
+_SECRET_KEY_MARKERS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_hash",
+    "passphrase",
+    "authorization",
+    "cookie",
+    "credential",
+)
+
+
+def _is_secret_key(key: object) -> bool:
+    lowered = str(key).lower()
+    return any(marker in lowered for marker in _SECRET_KEY_MARKERS)
+
+
+def _is_secret_str(value: object) -> bool:
+    return isinstance(value, SecretStr) or type(value).__name__ == "SecretStr"
+
+
+def _sanitize_fingerprint_value(obj: Any) -> Any:
+    """Recursively strip ``dry_run``, ``SecretStr`` values, and secret-named keys."""
+    if _is_secret_str(obj):
+        return "[redacted]"
+    if isinstance(obj, dict):
+        return {
+            str(key): _sanitize_fingerprint_value(value)
+            for key, value in obj.items()
+            if str(key) != "dry_run"
+            and not _is_secret_key(key)
+            and not _is_secret_str(value)
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_fingerprint_value(item) for item in obj]
+    if isinstance(obj, (set, frozenset)):
+        return sorted(
+            (_sanitize_fingerprint_value(item) for item in obj),
+            key=str,
+        )
+    return obj
+
+
 def request_fingerprint(surface: str, action: str, arguments: object) -> str:
-    if isinstance(arguments, dict):
-        arguments = {key: value for key, value in arguments.items() if key != "dry_run"}
-    payload = json.dumps([surface, action, arguments], sort_keys=True, default=str)
+    sanitized = _sanitize_fingerprint_value(arguments)
+    payload = json.dumps([surface, action, sanitized], sort_keys=True, default=str)
     return sha256(payload.encode("utf-8")).hexdigest()
 
 

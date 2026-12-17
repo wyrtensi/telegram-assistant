@@ -46,6 +46,8 @@ def _execute(
 
     try:
         result = main._run_cli_async(run())
+    except typer.Exit:
+        raise
     except Exception as exc:
         error_name = type(exc).__name__
         reasons = {

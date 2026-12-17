@@ -42,6 +42,7 @@ from telegram_assistant.telegram_client.errors import (
     AccountSafetyError,
     FloodWaitError,
     InviteOnlyViolationError,
+    raise_if_quarantined,
 )
 from telegram_assistant.topics.service import (
     TopicBackend,
@@ -180,17 +181,17 @@ class BotBackend(Protocol):
         user: str,
         add_admins: bool = False,
         rank: str = "bot",
-        change_info: bool = True,
+        change_info: bool = False,
         post_messages: bool = False,
         edit_messages: bool = False,
-        delete_messages: bool = True,
+        delete_messages: bool = False,
         ban_users: bool = True,
         invite_users: bool = True,
         pin_messages: bool = True,
         manage_topics: bool = True,
-        manage_call: bool = True,
+        manage_call: bool = False,
         anonymous: bool = False,
-        other: bool = True,
+        other: bool = False,
         post_stories: bool = False,
         edit_stories: bool = False,
         delete_stories: bool = False,
@@ -387,18 +388,18 @@ async def add_bot_to_chat(
     backend: BotBackend,
     start_param: str | None = None,
     as_admin: bool = False,
-    change_info: bool = True,
+    change_info: bool = False,
     post_messages: bool = False,
     edit_messages: bool = False,
-    delete_messages: bool = True,
+    delete_messages: bool = False,
     ban_users: bool = True,
     invite_users: bool = True,
     pin_messages: bool = True,
     manage_topics: bool = True,
-    manage_call: bool = True,
+    manage_call: bool = False,
     add_admins: bool = False,
     anonymous: bool = False,
-    other: bool = True,
+    other: bool = False,
     post_stories: bool = False,
     edit_stories: bool = False,
     delete_stories: bool = False,
@@ -419,6 +420,8 @@ async def add_bot_to_chat(
     account_id: str | None = None,
 ) -> BotAddResult | dict[str, Any]:
     """Add a Telegram bot to a chat, verifying ``is_bot`` and optionally promoting."""
+    if not dry_run:
+        raise_if_quarantined(rate_gate, account_id)
     normalized_bot = normalize_bot_ref(bot_ref)
     cleaned_start = start_param.strip() if isinstance(start_param, str) else None
     if cleaned_start == "":
@@ -667,6 +670,8 @@ async def bind_bot_command(
     sleep: SleepFn | None = None,
 ) -> BotBindResult | dict[str, Any]:
     """Send a bot command in a chat/topic, inspect the reply, and optionally clean up."""
+    if not dry_run:
+        raise_if_quarantined(rate_gate, account_id)
     if not isinstance(command_text, str) or not command_text.strip():
         raise ValueError("command_text must not be empty")
     cmd = command_text.strip()

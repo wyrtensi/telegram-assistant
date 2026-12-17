@@ -14,6 +14,10 @@ batches, quarantine the affected account, and emit operational alerts.
 
 from __future__ import annotations
 
+import math
+import time
+from typing import Any
+
 from telegram_assistant.worker.queue import FloodWaitError
 
 
@@ -250,6 +254,36 @@ def is_topic_not_modified(exc: BaseException) -> bool:
     return "TOPIC_NOT_MODIFIED" in str(exc)
 
 
+def raise_if_quarantined(
+    rate_gate: Any | None,
+    account_id: str | None = None,
+    *,
+    now: float | None = None,
+) -> None:
+    """Raise :class:`AccountSafetyError` if ``account_id`` has an active quarantine."""
+    if rate_gate is None:
+        return
+    get_fn = getattr(rate_gate, "get_quarantine", None)
+    if get_fn is None:
+        return
+    acct = account_id or "default"
+    record = get_fn(acct, now=now) if now is not None else get_fn(acct)
+    if record is None:
+        return
+    until_ts = record.get("until_ts")
+    remaining: int | None = None
+    if until_ts is not None:
+        current = float(now) if now is not None else time.time()
+        remaining = max(1, int(math.ceil(float(until_ts) - current)))
+    reason = record.get("reason") or "quarantined"
+    raise AccountSafetyError(
+        f"Account '{acct}' is quarantined: {reason}",
+        code="account_quarantined",
+        account_id=acct,
+        quarantine_seconds=remaining,
+    )
+
+
 __all__ = [
     "AccountBannedError",
     "AccountFrozenError",
@@ -259,6 +293,7 @@ __all__ = [
     "PeerFloodAccountError",
     "classify_account_safety_error",
     "is_topic_not_modified",
+    "raise_if_quarantined",
     "translate_flood_wait",
     "translate_rpc_error",
 ]

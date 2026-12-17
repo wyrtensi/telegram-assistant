@@ -359,3 +359,28 @@ def test_async_concurrent_imports_single_worker_executor_no_deadlock(tmp_path, m
     assert len(asyncio.run(run())) == 2
     data = yaml.safe_load(config.read_text(encoding="utf-8"))
     assert set(data["accounts"]) == {"first", "second", "third"}
+
+
+def test_add_account_default_storage_is_relative_to_config_dir_not_cwd(tmp_path, monkeypatch):
+    cfg_dir = tmp_path / "deploy" / "data"
+    cfg_dir.mkdir(parents=True)
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    secret = tmp_path / "hash.txt"
+    secret.write_text("secret-value", encoding="utf-8")
+    config = cfg_dir / "config.yml"
+
+    monkeypatch.chdir(other_cwd)
+    result = asyncio.run(
+        add_account(
+            "worker1",
+            config=config,
+            api_id=123,
+            api_hash_file=secret,
+        )
+    )
+    expected_dir = (cfg_dir / "accounts" / "worker1").resolve()
+    assert Path(result["storage_path"]) == expected_dir
+    assert Path(result["session_path"]) == expected_dir / "session.session"
+    assert expected_dir.is_dir()
+    assert not (other_cwd / "accounts").exists()

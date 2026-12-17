@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import time
 from contextlib import AsyncExitStack
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 from fastapi import HTTPException, Request
 from starlette.responses import JSONResponse
@@ -20,7 +23,11 @@ from telegram_assistant.telegram_client.accounts import (
     has_account_registry,
     probe_role_manager,
 )
-from telegram_assistant.telegram_client.roles import RoleAssignment, request_fingerprint
+from telegram_assistant.telegram_client.roles import (
+    RoleAssignment,
+    _sanitize_fingerprint_value,
+    request_fingerprint,
+)
 from telegram_assistant.telegram_client.session import SessionLockError
 from telegram_assistant.worker.queue import FloodWaitError
 
@@ -146,6 +153,7 @@ class AccountRuntime:
         *,
         active_probe: bool = False,
         auth_cache_ttl_seconds: float = 60.0,
+        include_accounts: bool = False,
     ) -> dict[str, object]:
         from telegram_assistant.health import (
             DATABASE_OK,
@@ -158,7 +166,7 @@ class AccountRuntime:
 
         enabled = [account for account in self.registry.list_accounts() if account["enabled"]]
         if self._restart_required or self._closed:
-            return {
+            payload: dict[str, object] = {
                 "status": "ok",
                 "telegram_session": "unavailable",
                 "database": "not_checked",
@@ -166,7 +174,11 @@ class AccountRuntime:
                 "account_count": len(enabled),
                 "connected_accounts": 0,
                 "authorized_accounts": 0,
+                "quarantined_accounts": 0,
             }
+            if include_accounts:
+                payload["accounts"] = {}
+            return payload
 
         db_path = (
             self.database_path
@@ -177,26 +189,32 @@ class AccountRuntime:
         if active_probe:
             async def probe_active(account_id: str):
                 _, config = self.registry.resolve(account_id)
-                return await collect_health(
+                report = await collect_health(
                     config,
                     session_manager=self.registry.get_manager(account_id),
                     database_path=self.database_path,
                     active_probe=True,
                 )
+                quarantined = await asyncio.to_thread(
+                    self.registry.is_quarantined, account_id, database_path=self.database_path
+                )
+                return account_id, report, quarantined
 
-            reports = await asyncio.gather(
+            probed = await asyncio.gather(
                 *(probe_active(account["account_id"]) for account in enabled)
             )
+            reports = [report for _, report, _ in probed]
             authorized = sum(report.telegram_session == SESSION_AUTHORIZED for report in reports)
             connected = sum(
                 (mgr := self.registry.get_existing_manager(account["account_id"])) is not None
                 and mgr.is_connected
                 for account in enabled
             )
+            quarantined_count = sum(1 for _, _, q in probed if q)
             session_status = "unauthorized"
             if authorized:
                 session_status = SESSION_AUTHORIZED if authorized == len(reports) else "partial"
-            return {
+            payload = {
                 "status": "ok",
                 "telegram_session": session_status,
                 "database": DATABASE_OK
@@ -206,7 +224,21 @@ class AccountRuntime:
                 "account_count": len(enabled),
                 "connected_accounts": connected,
                 "authorized_accounts": authorized,
+                "quarantined_accounts": quarantined_count,
             }
+            if include_accounts:
+                payload["accounts"] = {
+                    acc_id: {
+                        "connected": (
+                            (mgr := self.registry.get_existing_manager(acc_id)) is not None
+                            and mgr.is_connected
+                        ),
+                        "telegram_session": report.telegram_session,
+                        "quarantined": is_q,
+                    }
+                    for acc_id, report, is_q in probed
+                }
+            return payload
 
         # Passive multi-account health probe: never wake disconnected/sleeping
         # accounts and never spam get_me() on every HTTP health check.
@@ -246,7 +278,7 @@ class AccountRuntime:
             session_status = SESSION_DISCONNECTED
         else:
             session_status = "unauthorized"
-        return {
+        payload = {
             "status": "ok",
             "telegram_session": session_status,
             "database": db_status if results else "error",
@@ -255,15 +287,17 @@ class AccountRuntime:
             "connected_accounts": connected,
             "authorized_accounts": authorized,
             "quarantined_accounts": quarantined_count,
-            "accounts": {
+        }
+        if include_accounts:
+            payload["accounts"] = {
                 acc_id: {
                     "connected": is_conn,
                     "telegram_session": status,
                     "quarantined": is_q,
                 }
                 for acc_id, is_conn, status, is_q in results
-            },
-        }
+            }
+        return payload
 
     async def disconnect(self) -> None:
         """Close all child lifespans and account clients, preserving failures."""
@@ -289,6 +323,62 @@ class AccountDispatchMiddleware:
         self.app = app
         self.parent = parent
 
+    async def _active_quarantine(
+        self, runtime: AccountRuntime, account_id: str
+    ) -> dict[str, Any] | None:
+        parent_gate = getattr(self.parent.state, "rate_gate_store", None)
+        if parent_gate is not None:
+            get_fn = getattr(parent_gate, "get_quarantine", None)
+            if get_fn is not None:
+                try:
+                    record = await asyncio.to_thread(get_fn, account_id)
+                    if record is not None:
+                        return record
+                except Exception:
+                    pass
+        child_app = runtime._apps.get(account_id)
+        if child_app is not None:
+            child_gate = getattr(child_app.state, "rate_gate_store", None)
+            if child_gate is not None:
+                get_fn = getattr(child_gate, "get_quarantine", None)
+                if get_fn is not None:
+                    try:
+                        record = await asyncio.to_thread(get_fn, account_id)
+                        if record is not None:
+                            return record
+                    except Exception:
+                        pass
+        try:
+            return await asyncio.to_thread(
+                runtime.registry.get_quarantine,
+                account_id,
+                database_path=runtime.database_path,
+            )
+        except Exception:
+            return None
+
+    @staticmethod
+    def _quarantine_response(account_id: str, quarantine: dict[str, Any]) -> JSONResponse:
+        until_ts = quarantine.get("until_ts")
+        retry_after = (
+            max(1, int(math.ceil(float(until_ts) - time.time())))
+            if until_ts is not None
+            else None
+        )
+        reason = quarantine.get("reason") or "quarantined"
+        detail_msg = f"Account '{account_id}' is quarantined: {reason}"
+        headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
+        return JSONResponse(
+            {
+                "error": "account_quarantined",
+                "detail": detail_msg,
+                "account_id": account_id,
+                "retry_after_seconds": retry_after,
+            },
+            status_code=503,
+            headers=headers,
+        )
+
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "")
         if scope["type"] != "http" or not (path == "/telegram" or path.startswith("/telegram/")):
@@ -299,6 +389,7 @@ class AccountDispatchMiddleware:
         role = request.headers.get("X-Telegram-Role")
         request_id = request.headers.get("X-Telegram-Request-ID")
         runtime = self.parent.state.account_runtime
+        is_mutating = request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
         if (
             not has_account_registry(self.parent.state.config)
             and not has_account_registry(runtime.registry.config)
@@ -306,6 +397,23 @@ class AccountDispatchMiddleware:
             and role is None
             and request_id is None
         ):
+            if is_mutating:
+                selected_legacy = getattr(self.parent.state.config, "account_id", None) or "default"
+                quarantine = await self._active_quarantine(runtime, selected_legacy)
+                if quarantine is not None:
+                    try:
+                        await require_bearer_token(request, request.headers.get("Authorization"))
+                    except HTTPException as exc:
+                        await JSONResponse(
+                            {"detail": exc.detail},
+                            status_code=exc.status_code,
+                            headers=exc.headers,
+                        )(scope, receive, send)
+                        return
+                    await self._quarantine_response(selected_legacy, quarantine)(
+                        scope, receive, send
+                    )
+                    return
             await self.app(scope, receive, send)
             return
         try:
@@ -317,7 +425,7 @@ class AccountDispatchMiddleware:
             if role is None and request_id is not None:
                 raise RoleSelectionError("X-Telegram-Request-ID requires X-Telegram-Role")
             if role is not None:
-                write = request.method not in {"GET", "HEAD", "OPTIONS"}
+                write = is_mutating
                 fingerprint = None
                 if write and request_id is not None:
                     body = await request.body()
@@ -325,18 +433,25 @@ class AccountDispatchMiddleware:
                         intent = json.loads(body)
                     except (ValueError, UnicodeError):
                         intent = None
-                    if isinstance(intent, dict):
-                        intent.pop("dry_run", None)
-                        intent_body = json.dumps(intent, sort_keys=True).encode()
+                    if isinstance(intent, (dict, list)):
+                        sanitized_intent = _sanitize_fingerprint_value(intent)
+                        intent_digest = sha256(
+                            json.dumps(
+                                sanitized_intent, sort_keys=True, default=str
+                            ).encode("utf-8")
+                        ).hexdigest()
+                    elif not body:
+                        intent_digest = "empty"
                     else:
-                        intent_body = body
+                        # Avoid hashing raw unparsed bytes which may contain secrets/passwords.
+                        intent_digest = f"unparsed:{len(body)}"
                     fingerprint = request_fingerprint(
                         "http",
                         f"{request.method} {path}",
                         [
                             scope.get("query_string", b"").hex(),
                             request.headers.get("content-type"),
-                            sha256(intent_body).hexdigest(),
+                            intent_digest,
                         ],
                     )
 
@@ -356,6 +471,13 @@ class AccountDispatchMiddleware:
             else:
                 selected, _ = runtime.registry.resolve(account_id)
                 child_receive = receive
+                if is_mutating:
+                    quarantine = await self._active_quarantine(runtime, selected)
+                    if quarantine is not None:
+                        await self._quarantine_response(selected, quarantine)(
+                            scope, receive, send
+                        )
+                        return
             child = await runtime.get_app(selected, connect=role is None)
         except RoleSelectionError as exc:
             await JSONResponse({"detail": exc.detail()}, status_code=exc.status_code)(

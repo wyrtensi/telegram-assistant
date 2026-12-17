@@ -21,8 +21,10 @@ they are not naturally pinned to a Planfix task id).
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
+import time
 from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -52,14 +54,90 @@ from telegram_assistant.messages.rich_markdown import (
     normalize_rich_markdown,
 )
 from telegram_assistant.messages.sent_registry import SentMessageRegistry
+from telegram_assistant.observability.alerts import AlertEvent, AlertType
 from telegram_assistant.persistence import idempotency
 from telegram_assistant.persistence.models import (
     OperationRecord,
     OperationStatus,
 )
 from telegram_assistant.persistence.store import OperationStore
+from telegram_assistant.telegram_client.errors import (
+    AccountBannedError,
+    AccountFrozenError,
+    AccountSafetyError,
+    PeerFloodAccountError,
+    raise_if_quarantined,
+)
 from telegram_assistant.topics import TopicBackend, TopicSummary
 from telegram_assistant.worker.queue import FloodWaitError
+
+logger = logging.getLogger(__name__)
+
+
+def _alert_type_for_safety_error(exc: AccountSafetyError) -> AlertType:
+    if isinstance(exc, PeerFloodAccountError):
+        return AlertType.ACCOUNT_PEER_FLOOD
+    if isinstance(exc, AccountFrozenError):
+        return AlertType.ACCOUNT_FROZEN
+    if isinstance(exc, AccountBannedError):
+        return AlertType.ACCOUNT_BANNED
+    return AlertType.ACCOUNT_FROZEN
+
+
+async def _record_safety_incident(
+    exc: AccountSafetyError,
+    *,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+    chat_id: int | None = None,
+    operation_id: str | None = None,
+    operation: str = "messages",
+) -> None:
+    """Record account quarantine in ``rate_gate`` and emit alert to ``alert_sink``."""
+    acct = exc.account_id or account_id or "default"
+    if rate_gate is not None:
+        record_fn = getattr(rate_gate, "record_quarantine", None)
+        if record_fn is not None:
+            until_ts = (
+                time.time() + float(exc.quarantine_seconds)
+                if exc.quarantine_seconds is not None
+                else None
+            )
+            try:
+                record_fn(acct, exc.code, until_ts)
+            except Exception:
+                logger.warning(
+                    "failed to record quarantine for account=%s reason=%s",
+                    acct,
+                    exc.code,
+                    exc_info=True,
+                )
+    if alert_sink is not None:
+        emit_fn = getattr(alert_sink, "emit", None)
+        if emit_fn is not None:
+            event = AlertEvent(
+                type=_alert_type_for_safety_error(exc),
+                message=f"Account safety incident ({exc.code}) on account={acct}: {exc}",
+                severity="error",
+                context={
+                    "account_id": acct,
+                    "code": exc.code,
+                    "quarantine_seconds": exc.quarantine_seconds,
+                    "chat_id": chat_id,
+                    "operation_id": operation_id,
+                    "operation": operation,
+                },
+            )
+            try:
+                await emit_fn(event)
+            except Exception:
+                logger.warning(
+                    "failed to emit safety alert for account=%s code=%s",
+                    acct,
+                    exc.code,
+                    exc_info=True,
+                )
 
 #: Server-side ceiling for a rich message's markdown source, in characters.
 #: Telegram accepts exactly this many (verified in the Task 1 spike:
@@ -780,6 +858,9 @@ async def send_message(
     authorizer: Authorizer | None = None,
     sent_registry: SentMessageRegistry | None = None,
     downloader: Downloader | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> tuple[SendMessageResult, OperationRecord]:
     """Send a single message (or service command), or replay the saved result.
 
@@ -901,6 +982,8 @@ async def send_message(
             max_bytes=request.base64_max_bytes,
         )
 
+    raise_if_quarantined(rate_gate, account_id)
+
     if authorizer is not None:
         await authorizer.require(request.telegram_chat_id, AccessLevel.WRITE)
 
@@ -989,6 +1072,21 @@ async def send_message(
                 **extra,
             )
             primary_id, all_ids = _normalize_message_ids(raw_id)
+        except AccountSafetyError as exc:
+            store.mark_needs_review(
+                operation_id,
+                f"account safety error ({exc.code}) during message send: {exc}",
+            )
+            await _record_safety_incident(
+                exc,
+                rate_gate=rate_gate,
+                alert_sink=alert_sink,
+                account_id=account_id,
+                chat_id=request.telegram_chat_id,
+                operation_id=operation_id,
+                operation="send_message",
+            )
+            raise
         except FloodWaitError as exc:
             # FLOOD_WAIT is transient — marking the op `failed` would lock the
             # idempotency key on a terminal state and the retry would surface
@@ -1396,6 +1494,9 @@ async def mass_send_message(
     request: MassSendRequest,
     authorizer: Authorizer | None = None,
     sent_registry: SentMessageRegistry | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> MassSendResult:
     """Send ``request.text`` to every chat in ``folder_name`` that has the
     matching ``topic_name``.
@@ -1410,6 +1511,8 @@ async def mass_send_message(
         raise ValueError("mass send requires non-empty text")
     if not request.topic_name.strip():
         raise ValueError("mass send requires non-empty topic_name")
+
+    raise_if_quarantined(rate_gate, account_id)
 
     snapshot = await resolve_folder(
         folder_backend,
@@ -1520,7 +1623,12 @@ async def mass_send_message(
                 store=store,
                 request=send_req,
                 sent_registry=sent_registry,
+                rate_gate=rate_gate,
+                alert_sink=alert_sink,
+                account_id=account_id,
             )
+        except AccountSafetyError:
+            raise
         except (MessageSendFailed, MessageSendPending, MessageSendNeedsReview) as exc:
             failed += 1
             items.append(

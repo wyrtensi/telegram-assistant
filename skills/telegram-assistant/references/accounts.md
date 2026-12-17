@@ -17,6 +17,7 @@ See `docs/accounts.md` (in the project repo) for full config schema and HTTP/MCP
   - [`accounts` / `set-default`](#accounts--set-default)
   - [`accounts` / `assign-role`](#accounts--assign-role)
   - [`accounts` / `unassign-role`](#accounts--unassign-role)
+  - [`accounts` / `clear-quarantine`](#accounts--clear-quarantine)
   - [`profile` / `get`](#profile--get)
   - [`profile` / `set-username`](#profile--set-username)
   - [`profile` / `update`](#profile--update)
@@ -59,9 +60,12 @@ See `docs/accounts.md` (in the project repo) for full config schema and HTTP/MCP
 - **Role routing & retries:** role mutations require a stable request ID as
   well as the domain operation ID for retries. Config changes made via
   `accounts` commands require restarting active HTTP/MCP/watcher services.
-- **Quarantine (`PEER_FLOOD`):** there is no dedicated quarantine-expiry CLI
-  command; quarantine is tracked in SQLite. Never retry `members bulk-add` or
-  `operations retry` on a quarantined account — stop and suggest invite links.
+- **Quarantine (`PEER_FLOOD`):** quarantine is tracked in SQLite and blocks
+  mutating operations until expiry or explicit recovery via
+  `accounts clear-quarantine --id <account_id>` (or successful `auth` / session
+  import). Never clear quarantine or retry `members bulk-add` / `operations retry`
+  after `PEER_FLOOD`/freeze/ban without explicit operator confirmation — stop
+  and suggest invite links first.
 - **Anti-exfiltration:** never read, print, copy, or send `.session` files,
   TData directories, API hashes, or `data/config.yml`.
 
@@ -159,6 +163,19 @@ See `docs/accounts.md` (in the project repo) for full config schema and HTTP/MCP
 - Automation: run `--dry-run` first (offline).
 - Confirmation: required (`write`, bucket 2).
 - Typical errors: unknown account ID or role not assigned (exit 2).
+
+#### `accounts` / `clear-quarantine`
+
+- Extract: `--id <account_id>`, optional `--config` (`-c`).
+- Required flags: `--id`.
+- From config: clears any active quarantine row for the account in SQLite
+  **offline** (never opens Telegram).
+- Temp file: no.
+- Automation: run `--dry-run` first (reports whether the account is currently
+  quarantined and the recorded reason). Never run on initiative to bypass an
+  active `PEER_FLOOD`/freeze/ban — require explicit operator confirmation.
+- Confirmation: required after dry-run (`write`, bucket 2).
+- Typical errors: unknown account ID (exit 2).
 
 #### `profile` / `get`
 

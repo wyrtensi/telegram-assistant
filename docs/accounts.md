@@ -150,6 +150,12 @@ telegram-assistant --account watcher folders inspect --config data/config.yml
 ```
 
 Independent CLI processes can operate different configured sessions at once.
+**Single-process-per-session:** one `.session` file may only be opened by a single
+process at a time (a CLI command and a running HTTP/MCP/watcher service cannot
+share the same account session simultaneously). `TelethonSessionManager` acquires
+an exclusive `<session>.lock` and exits cleanly with a session-locked error when
+another process holds the lock — stop the competing service or use a separate
+account.
 HTTP requests select an account with `X-Telegram-Account` alongside the existing
 bearer token. Successful dispatched responses echo the account header.
 `GET /accounts` lists safe profile metadata with bearer authentication.
@@ -229,17 +235,24 @@ telegram-assistant accounts enable --id worker --config data/config.yml
 telegram-assistant accounts set-default --id worker --config data/config.yml
 telegram-assistant accounts assign-role --id worker --role worker --config data/config.yml
 telegram-assistant accounts unassign-role --id worker --role worker --config data/config.yml
+telegram-assistant accounts clear-quarantine --id worker --config data/config.yml --dry-run
+telegram-assistant accounts clear-quarantine --id worker --config data/config.yml
 telegram-assistant accounts remove --id worker --config data/config.yml --dry-run
 ```
 
-Registration creates private account storage under `accounts/<id>`, copies
+Registration creates private account storage under `<config-dir>/accounts/<id>`
+(for example `data/accounts/<id>` when using `data/config.yml`, overrideable
+with `--accounts-dir`), copies
 original input files, imports a session and atomically saves the profile. A new
 configuration takes API credentials from JSON or `--api-id` and
 `--api-hash-file`. Existing legacy identity is retained as `default` when adding
 a second account. A managed empty registry stays empty. Removal retires its ID
 and preserves files. Retired IDs remain reserved for historical ownership.
 All configuration writers share an interprocess lock and atomic replacement.
-All lifecycle mutations support `--dry-run`.
+All lifecycle mutations support `--dry-run`. Successful `auth` login/import and
+`accounts add --source` session imports automatically clear any prior quarantine
+record for that account, and operators can clear a quarantine explicitly with
+`accounts clear-quarantine --id <id>`.
 
 Imports accept `--method auto|session|telethon|pyrogram|tdata|auth-key` on `auth`,
 or `--format` on `accounts add`. TData accepts folders and ZIP archives.

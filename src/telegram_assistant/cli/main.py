@@ -172,13 +172,28 @@ def _config_without_auto_post_login(config: AppConfig) -> AppConfig:
     return config.model_copy(update=updates) if updates else config
 
 
+def _format_session_lock_error(exc: BaseException) -> str:
+    return (
+        f"session locked: {exc} "
+        "(another process such as the HTTP/MCP server or watcher holds this "
+        ".session lock; CLI and service processes cannot share one .session "
+        "file simultaneously — stop the other process or use a separate account)"
+    )
+
+
 def _run_cli_async(coro):
     """Run ``coro`` on the active CLI ``asyncio.Runner`` (if one is open) or ``asyncio.run``."""
+    from telegram_assistant.telegram_client.session import SessionLockError
+
     ctx = get_current_context(silent=True)
     runner = ctx.meta.get("telegram_cli_runner") if ctx is not None else None
-    if runner is not None:
-        return runner.run(coro)
-    return asyncio.run(coro)
+    try:
+        if runner is not None:
+            return runner.run(coro)
+        return asyncio.run(coro)
+    except SessionLockError as exc:
+        typer.echo(_format_session_lock_error(exc), err=True)
+        raise typer.Exit(code=1) from exc
 
 
 def _cli_rate_gate_optional(config: AppConfig):
@@ -192,6 +207,26 @@ def _cli_rate_gate_optional(config: AppConfig):
         )
     except Exception:
         return None
+
+
+def _cli_member_pacer(config):
+    """Build the member-moderation pacer for a CLI invocation."""
+    tg = getattr(config, "telegram", None) if config is not None else None
+    if tg is None:
+        return None
+    min_interval = float(getattr(tg, "invite_min_interval_seconds", 0.0) or 0.0)
+    daily_limit = int(getattr(tg, "invite_daily_limit", 0) or 0)
+    jitter_ratio = float(getattr(tg, "pacing_jitter_ratio", 0.0) or 0.0)
+    if min_interval <= 0.0 and daily_limit <= 0:
+        return None
+    from telegram_assistant.messages import Pacer
+
+    return Pacer(
+        _cli_rate_gate_optional(config),
+        min_interval_seconds=min_interval,
+        jitter_ratio=jitter_ratio,
+        daily_limit=daily_limit,
+    )
 
 
 def _effective_config(config_path: Path | None) -> AppConfig:
@@ -414,6 +449,11 @@ def auth_cmd(
         except (ValueError, OSError) as exc:
             typer.echo(f"Import failed: {exc}", err=True)
             raise typer.Exit(code=2) from exc
+        if not dry_run:
+            AccountRegistry(config).clear_quarantine(
+                config.account_id,
+                database_path=default_database_path(config),
+            )
         payload = {
             "status": "dry_run" if dry_run else "imported",
             "account_id": config.account_id,
@@ -436,10 +476,21 @@ def auth_cmd(
 
     manager = _build_session_manager(config_path)
 
+    def _clear_auth_quarantine() -> None:
+        try:
+            auth_cfg = _effective_config(config_path)
+            AccountRegistry(auth_cfg).clear_quarantine(
+                auth_cfg.account_id,
+                database_path=default_database_path(auth_cfg),
+            )
+        except Exception:
+            pass
+
     async def _run() -> None:
         try:
             state = await manager.state()
             if state.authorized:
+                _clear_auth_quarantine()
                 typer.echo(
                     "Telethon session already authorized: "
                     f"{_format_me(state.me)} "
@@ -451,6 +502,7 @@ def auth_cmd(
                 f"Session will be stored at: {state.session_path}"
             )
             new_state = await manager.interactive_login()
+            _clear_auth_quarantine()
             typer.echo(
                 f"Login successful: {_format_me(new_state.me)} (session={new_state.session_path})"
             )
@@ -459,6 +511,8 @@ def auth_cmd(
 
     try:
         _run_cli_async(_run())
+    except typer.Exit:
+        raise
     except KeyboardInterrupt:
         typer.echo("Aborted.", err=True)
         raise typer.Exit(code=130) from None
@@ -492,6 +546,15 @@ def _raise_for_access_or_entity_error(exc: BaseException) -> None:
 
     Anything else is left for the caller's generic handler.
     """
+    if isinstance(exc, typer.Exit):
+        raise exc
+
+    from telegram_assistant.telegram_client.session import SessionLockError
+
+    if isinstance(exc, SessionLockError):
+        typer.echo(_format_session_lock_error(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
     if isinstance(exc, IdempotencyConflictError):
         typer.echo(f"operation conflict: {exc}", err=True)
         raise typer.Exit(code=2) from exc
@@ -683,6 +746,8 @@ def health_cmd(
 
     try:
         payload = _run_cli_async(_run())
+    except typer.Exit:
+        raise
     except Exception as exc:  # pragma: no cover - defensive guard
         typer.echo(f"Health check failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -1006,6 +1071,8 @@ def groups_create(
 
             try:
                 folder_payload = _run_cli_async(_check_folder())
+            except typer.Exit:
+                raise
             except FolderError as exc:
                 typer.echo(str(exc), err=True)
                 raise typer.Exit(code=2) from exc
@@ -4546,6 +4613,7 @@ def members_demote(
                 protected_users=protected,
                 force=force,
                 authorizer=authorizer,
+                pacer=_cli_member_pacer(config),
                 rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
@@ -4690,6 +4758,7 @@ def members_restrict(
                 protected_users=protected,
                 force=force,
                 authorizer=authorizer,
+                pacer=_cli_member_pacer(config),
                 rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
@@ -4764,6 +4833,7 @@ def members_unban(
                 user=user,
                 dry_run=dry_run,
                 authorizer=authorizer,
+                pacer=_cli_member_pacer(config),
                 rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
@@ -4878,6 +4948,7 @@ def members_promote(
                 rank=rank,
                 dry_run=dry_run,
                 authorizer=authorizer,
+                pacer=_cli_member_pacer(config),
                 rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
@@ -4961,6 +5032,7 @@ def members_set_rank(
                 protected_users=protected,
                 force=force,
                 authorizer=authorizer,
+                pacer=_cli_member_pacer(config),
                 rate_gate=_cli_rate_gate_optional(config),
                 account_id=getattr(config, "account_id", None),
             )
@@ -9486,6 +9558,8 @@ def folders_inspect(
 
     try:
         payload = _run_cli_async(_run())
+    except typer.Exit:
+        raise
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -9546,6 +9620,8 @@ def folders_unread(
 
     try:
         payload = _run_cli_async(_run())
+    except typer.Exit:
+        raise
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -11372,18 +11448,18 @@ def bots_add(
     folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
     start_param: str | None = typer.Option(None, "--start-param", help="Optional deep-link start parameter (uses StartBotRequest)."),
     as_admin: bool = typer.Option(False, "--as-admin", help="Promote the bot to admin after adding."),
-    change_info: bool = typer.Option(True, "--change-info/--no-change-info", help="Admin right: change chat info."),
+    change_info: bool = typer.Option(False, "--change-info/--no-change-info", help="Admin right: change chat info."),
     post_messages: bool = typer.Option(False, "--post-messages/--no-post-messages", help="Admin right: post messages."),
     edit_messages: bool = typer.Option(False, "--edit-messages/--no-edit-messages", help="Admin right: edit messages."),
-    delete_messages: bool = typer.Option(True, "--delete-messages/--no-delete-messages", help="Admin right: delete messages."),
+    delete_messages: bool = typer.Option(False, "--delete-messages/--no-delete-messages", help="Admin right: delete messages."),
     ban_users: bool = typer.Option(True, "--ban-users/--no-ban-users", help="Admin right: ban users."),
     invite_users: bool = typer.Option(True, "--invite-users/--no-invite-users", help="Admin right: invite users."),
     pin_messages: bool = typer.Option(True, "--pin-messages/--no-pin-messages", help="Admin right: pin messages."),
     manage_topics: bool = typer.Option(True, "--manage-topics/--no-manage-topics", help="Admin right: manage forum topics."),
-    manage_call: bool = typer.Option(True, "--manage-call/--no-manage-call", help="Admin right: manage calls."),
+    manage_call: bool = typer.Option(False, "--manage-call/--no-manage-call", help="Admin right: manage calls."),
     add_admins: bool = typer.Option(False, "--add-admins/--no-add-admins", help="Admin right: add admins."),
     anonymous: bool = typer.Option(False, "--anonymous/--no-anonymous", help="Admin right: anonymous."),
-    other: bool = typer.Option(True, "--other/--no-other", help="Admin right: other/manage chat."),
+    other: bool = typer.Option(False, "--other/--no-other", help="Admin right: other/manage chat."),
     post_stories: bool = typer.Option(False, "--post-stories/--no-post-stories", help="Admin right: post stories."),
     edit_stories: bool = typer.Option(False, "--edit-stories/--no-edit-stories", help="Admin right: edit stories."),
     delete_stories: bool = typer.Option(False, "--delete-stories/--no-delete-stories", help="Admin right: delete stories."),

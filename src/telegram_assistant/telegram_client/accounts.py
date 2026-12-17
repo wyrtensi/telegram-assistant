@@ -484,6 +484,27 @@ class AccountRegistry:
         except TelethonFloodWaitError as exc:
             raise translate_flood_wait(exc) from exc
         except Exception as exc:
+            cls_name = type(exc).__name__
+            rpc_message = getattr(exc, "message", None)
+            combined_upper = " ".join(
+                part
+                for part in (
+                    cls_name,
+                    str(exc),
+                    rpc_message if isinstance(rpc_message, str) else "",
+                )
+                if part
+            ).upper()
+            if (
+                cls_name == "AuthKeyUnregisteredError"
+                or "AUTH_KEY_UNREGISTERED" in combined_upper
+            ):
+                logger.info(
+                    "role candidate unauthorized (unregistered auth key) role=%s account_id=%s",
+                    role,
+                    account_id,
+                )
+                return False, False
             safety = classify_account_safety_error(
                 exc, account_id=account_id, quarantine_seconds=quarantine_seconds
             )

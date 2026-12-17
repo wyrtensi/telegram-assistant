@@ -76,18 +76,18 @@ class BotAddBody(_BotChatTargetBody):
     bot: str | int
     start_param: str | None = None
     as_admin: bool = False
-    change_info: bool = True
+    change_info: bool = False
     post_messages: bool = False
     edit_messages: bool = False
-    delete_messages: bool = True
+    delete_messages: bool = False
     ban_users: bool = True
     invite_users: bool = True
     pin_messages: bool = True
     manage_topics: bool = True
-    manage_call: bool = True
+    manage_call: bool = False
     add_admins: bool = False
     anonymous: bool = False
-    other: bool = True
+    other: bool = False
     post_stories: bool = False
     edit_stories: bool = False
     delete_stories: bool = False

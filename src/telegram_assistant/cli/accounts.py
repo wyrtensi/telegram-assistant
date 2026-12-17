@@ -11,6 +11,7 @@ import typer
 
 from telegram_assistant.account_management import add_account, modify_account
 from telegram_assistant.config import load_config
+from telegram_assistant.health import default_database_path
 from telegram_assistant.telegram_client.accounts import AccountRegistry
 
 accounts_app = typer.Typer(help="Manage Telegram accounts.", no_args_is_help=True)
@@ -132,3 +133,48 @@ def unassign_role(
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
 ):
     _change("unassign-role", account_id, config, dry_run, role)
+
+
+@accounts_app.command("clear-quarantine")
+def clear_quarantine(
+    account_id: Annotated[str, typer.Option("--id")],
+    config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+):
+    """Clear any active anti-ban quarantine record for an account."""
+
+    def _perform():
+        cfg = load_config(config)
+        registry = AccountRegistry(cfg)
+        known_ids = {entry["account_id"] for entry in registry.list_accounts()}
+        if account_id not in known_ids:
+            raise ValueError(f"Unknown account: {account_id}")
+        db_path = default_database_path(cfg)
+        existing = registry.get_quarantine(account_id, database_path=db_path)
+        if dry_run:
+            return {
+                "status": "dry_run",
+                "dry_run": True,
+                "command": "accounts.clear-quarantine",
+                "would": f"Clear quarantine for account {account_id}",
+                "resolved": {
+                    "account_id": account_id,
+                    "quarantined": existing is not None,
+                    "reason": existing["reason"] if existing is not None else None,
+                },
+                "planned_actions": (
+                    [f"Clear active quarantine for account {account_id}"]
+                    if existing is not None
+                    else [f"No active quarantine found for account {account_id}"]
+                ),
+                "warnings": [],
+            }
+        registry.clear_quarantine(account_id, database_path=db_path)
+        return {
+            "status": "cleared",
+            "account_id": account_id,
+            "was_quarantined": existing is not None,
+            "previous_reason": existing["reason"] if existing is not None else None,
+        }
+
+    _output(_perform)

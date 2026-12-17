@@ -136,7 +136,13 @@ def run(config_path: Annotated[Path | None, typer.Option("--config", "-c")] = No
             finally:
                 await runtime.disconnect()
 
+    from telegram_assistant.cli.main import _format_session_lock_error
+    from telegram_assistant.telegram_client.session import SessionLockError
+
     try:
         asyncio.run(serve())
+    except SessionLockError as exc:
+        typer.echo(_format_session_lock_error(exc), err=True)
+        raise typer.Exit(1) from exc
     except KeyboardInterrupt:
         raise typer.Exit(130) from None

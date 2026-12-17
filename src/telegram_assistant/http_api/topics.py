@@ -521,6 +521,13 @@ def _worker_queue_for_request(request: Request) -> WorkerQueue:
     )
 
 
+def _rate_gate_and_account(request: Request) -> tuple[Any | None, str | None]:
+    rate_gate = getattr(request.app.state, "rate_gate_store", None)
+    config = getattr(request.app.state, "config", None)
+    account_id = getattr(config, "account_id", None) if config is not None else None
+    return rate_gate, account_id
+
+
 def build_router() -> APIRouter:
     router = APIRouter(dependencies=[BearerAuth])
 
@@ -538,12 +545,15 @@ def build_router() -> APIRouter:
             message=body.message,
         )
 
+        rate_gate, account_id = _rate_gate_and_account(request)
         try:
             result, op = await create_topic(
                 backend=backend,
                 store=store,
                 request=domain_request,
                 plugins=request.app.state.plugin_registry,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except TopicCreatePending as exc:
             raise HTTPException(
@@ -606,6 +616,7 @@ def build_router() -> APIRouter:
             operation_id=body.operation_id,
         )
 
+        rate_gate, account_id = _rate_gate_and_account(request)
         try:
             result, op = await bulk_create_topics(
                 backend=backend,
@@ -613,6 +624,8 @@ def build_router() -> APIRouter:
                 queue=queue,
                 request=domain_request,
                 plugins=request.app.state.plugin_registry,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except BulkTopicCreatePending as exc:
             raise HTTPException(
@@ -670,9 +683,14 @@ def build_router() -> APIRouter:
             reason=body.reason,
         )
 
+        rate_gate, account_id = _rate_gate_and_account(request)
         try:
             result, op = await close_topic(
-                backend=backend, store=store, request=domain_request
+                backend=backend,
+                store=store,
+                request=domain_request,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except TopicClosePending as exc:
             raise HTTPException(
@@ -730,9 +748,14 @@ def build_router() -> APIRouter:
             reason=body.reason,
         )
 
+        rate_gate, account_id = _rate_gate_and_account(request)
         try:
             result, op = await open_topic(
-                backend=backend, store=store, request=domain_request
+                backend=backend,
+                store=store,
+                request=domain_request,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except TopicOpenPending as exc:
             raise HTTPException(
@@ -779,9 +802,14 @@ def build_router() -> APIRouter:
             new_title=new_title,
             reason=reason,
         )
+        rate_gate, account_id = _rate_gate_and_account(request)
         try:
             result, op = await rename_topic(
-                backend=backend, store=store, request=domain_request
+                backend=backend,
+                store=store,
+                request=domain_request,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except TopicRenamePending as exc:
             raise HTTPException(
@@ -992,6 +1020,7 @@ def build_router() -> APIRouter:
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)
         )
+        rate_gate, account_id = _rate_gate_and_account(request)
         try:
             result = await pin_topic(
                 resolved_chat_id,
@@ -1000,6 +1029,8 @@ def build_router() -> APIRouter:
                 pinned=body.pinned,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
@@ -1085,6 +1116,7 @@ def build_router() -> APIRouter:
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)
         )
+        rate_gate, account_id = _rate_gate_and_account(request)
         try:
             result = await delete_topic(
                 resolved_chat_id,
@@ -1092,6 +1124,8 @@ def build_router() -> APIRouter:
                 backend=backend,
                 dry_run=eff_dry_run,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
@@ -1132,6 +1166,7 @@ def build_router() -> APIRouter:
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)
         )
+        rate_gate, account_id = _rate_gate_and_account(request)
         try:
             result = await set_general_topic_hidden(
                 resolved_chat_id,
@@ -1139,6 +1174,8 @@ def build_router() -> APIRouter:
                 hidden=body.hidden,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
@@ -1177,6 +1214,7 @@ def build_router() -> APIRouter:
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)
         )
+        rate_gate, account_id = _rate_gate_and_account(request)
         try:
             result = await edit_topic(
                 resolved_chat_id,
@@ -1188,6 +1226,8 @@ def build_router() -> APIRouter:
                 hidden=body.hidden,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc

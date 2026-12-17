@@ -17,19 +17,19 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
 ## Default admin rights & least-privilege warning
 
 When `--as-admin` is passed to `bots add`, Telegram receives a complete
-`ChatAdminRights` object. **8 flags default to `True`:**
+`ChatAdminRights` object. **4 flags default to `True`** (and 15 default to `False`,
+including `--change-info`, `--delete-messages`, `--manage-call`, and `--other`):
 
 | Default `True` (pass `--no-*` to revoke!) | Default `False` |
 |---|---|
-| `--change-info`, `--delete-messages`, `--ban-users`, `--invite-users`, `--pin-messages`, `--manage-topics`, `--manage-call`, `--other` | `--post-messages`, `--edit-messages`, `--add-admins`, `--anonymous`, `--post-stories`, `--edit-stories`, `--delete-stories`, `--manage-direct-messages`, `--manage-ranks`, `--manage-linked-peers`, `--manage-welcome-messages` |
+| `--ban-users`, `--invite-users`, `--pin-messages`, `--manage-topics` | `--change-info`, `--post-messages`, `--edit-messages`, `--delete-messages`, `--manage-call`, `--add-admins`, `--anonymous`, `--other`, `--post-stories`, `--edit-stories`, `--delete-stories`, `--manage-direct-messages`, `--manage-ranks`, `--manage-linked-peers`, `--manage-welcome-messages` |
 
 - Default `--rank`: `'bot'` (omit `--rank` unless the human asks for a custom
   title, or show the default `'bot'` in the plan).
 - **CRITICAL (least privilege):** if the human asks for ONLY specific rights
-  (e.g. «только управление топиками и приглашения, без бана и удаления»), you
+  (e.g. «только управление топиками и приглашения, без бана и закрепления»), you
   **must explicitly pass `--no-*` for every unwanted default-`True` flag**
-  (`--no-change-info --no-delete-messages --no-ban-users --no-pin-messages --no-manage-call --no-other`
-  plus `--no-add-admins` etc.). Otherwise the bot silently receives ban/delete rights.
+  (`--no-ban-users --no-pin-messages`). Otherwise the bot silently receives ban/pin rights.
 - **Group-type compatibility:** `bots add` supports **both supergroups/channels**
   (`channels.InviteToChannelRequest` / `channels.EditAdminRequest`) and legacy
   **`basic_group`** chats (`messages.AddChatUserRequest` / boolean
@@ -131,7 +131,7 @@ Request: «Добавь @planfix_bot в чат Клиент / проект ад�
 
 3. Show resolved chat, bot identity, and confirm from dry-run JSON that only
    `manage_topics: true` and `invite_users: true` are enabled while all other
-   10 rights are `false`.
+   rights are `false`.
 4. Confirm via `AskUserQuestion`, then re-run without `--dry-run`.
 
 ### `bots bind` (after `bots add`)

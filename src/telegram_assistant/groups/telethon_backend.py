@@ -85,6 +85,34 @@ class TelethonGroupBackend:
             return MemberAlreadyPresentError(str(exc) or "UserAlreadyParticipantError")
         return translate_flood_wait(exc)
 
+    async def _toggle_forum(self, channel: Any) -> None:
+        from telethon.tl.functions.channels import ToggleForumRequest
+
+        # Inspect ToggleForumRequest signature so layer-228 builds (which
+        # require `tabs` and `sidebar`) and older builds both work cleanly.
+        params = inspect.signature(ToggleForumRequest.__init__).parameters
+        toggle_kwargs: dict[str, Any] = {"channel": channel, "enabled": True}
+        if "tabs" in params:
+            toggle_kwargs["tabs"] = True
+        if "sidebar" in params:
+            toggle_kwargs["sidebar"] = False
+        try:
+            toggle_req = ToggleForumRequest(**toggle_kwargs)
+        except TypeError:
+            toggle_req = ToggleForumRequest(channel=channel, enabled=True)
+        try:
+            await self._client(toggle_req)
+        except Exception as exc:
+            raise self._translate_error(exc) from exc
+
+    async def enable_forum(self, *, chat_id: int) -> None:
+        """Enable forum topics on an already-created supergroup."""
+        try:
+            channel = await self._client.get_input_entity(chat_id)
+        except Exception as exc:
+            raise self._translate_error(exc) from exc
+        await self._toggle_forum(channel)
+
     async def create_supergroup(
         self,
         *,
@@ -92,10 +120,7 @@ class TelethonGroupBackend:
         about: str | None,
         enable_topics: bool,
     ) -> int:
-        from telethon.tl.functions.channels import (
-            CreateChannelRequest,
-            ToggleForumRequest,
-        )
+        from telethon.tl.functions.channels import CreateChannelRequest
 
         try:
             result = await self._client(
@@ -122,22 +147,7 @@ class TelethonGroupBackend:
                     self._jitter_ratio,
                     sleep=self._sleep,
                 )
-            # Inspect ToggleForumRequest signature so layer-228 builds (which
-            # require `tabs` and `sidebar`) and older builds both work cleanly.
-            params = inspect.signature(ToggleForumRequest.__init__).parameters
-            toggle_kwargs: dict[str, Any] = {"channel": channel, "enabled": True}
-            if "tabs" in params:
-                toggle_kwargs["tabs"] = True
-            if "sidebar" in params:
-                toggle_kwargs["sidebar"] = False
-            try:
-                toggle_req = ToggleForumRequest(**toggle_kwargs)
-            except TypeError:
-                toggle_req = ToggleForumRequest(channel=channel, enabled=True)
-            try:
-                await self._client(toggle_req)
-            except Exception as exc:
-                raise self._translate_error(exc) from exc
+            await self._toggle_forum(channel)
         return chat_id
 
     async def add_member(self, *, chat_id: int, user: str) -> None:

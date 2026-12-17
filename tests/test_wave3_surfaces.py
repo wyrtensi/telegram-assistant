@@ -521,7 +521,7 @@ def test_http_bots_add_bind_and_error_mapping(
     assert resp.status_code == 429
     assert resp.json()["detail"]["error"] == "budget_exceeded"
 
-    # AccountSafetyError -> 503
+    # AccountSafetyError -> 503 and records quarantine
     fakes["bot"].raise_on_add = AccountFrozenError("FROZEN_METHOD_INVALID")
     resp = client.post(
         "/telegram/bots/add",
@@ -531,6 +531,18 @@ def test_http_bots_add_bind_and_error_mapping(
     assert resp.status_code == 503
     assert resp.json()["detail"]["error"] == "account_frozen"
     fakes["bot"].raise_on_add = None
+
+    # Active quarantine blocks subsequent mutating calls until cleared
+    blocked = client.post(
+        "/telegram/bots/bind",
+        headers=AUTH,
+        json={"chat_id": -100500, "command": "/task 123"},
+    )
+    assert blocked.status_code == 503
+    assert blocked.json()["error"] == "account_quarantined"
+    if getattr(app.state, "rate_gate_store", None) is not None:
+        app.state.rate_gate_store.clear_quarantine("default")
+    app.state.account_runtime.registry.clear_quarantine("default")
 
     # Live bots bind with topic_name + cleanup
     resp = client.post(

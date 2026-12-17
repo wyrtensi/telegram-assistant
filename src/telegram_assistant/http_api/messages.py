@@ -30,6 +30,7 @@ from telegram_assistant.http_api.access import (
     translate_access_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.http_api.groups import translate_safety_or_budget_error
 from telegram_assistant.messages import (
     AttachmentError,
     Base64Attachment,
@@ -81,6 +82,10 @@ from telegram_assistant.messages import (
     validate_file_urls,
 )
 from telegram_assistant.persistence.store import OperationStore
+from telegram_assistant.telegram_client.errors import (
+    AccountSafetyError,
+    BudgetExceededError,
+)
 from telegram_assistant.topics import (
     AmbiguousTopicNameError,
     TopicBackend,
@@ -796,6 +801,13 @@ def _translate_folder_error(exc: Exception) -> HTTPException:
     )
 
 
+def _rate_gate_and_account(request: Request) -> tuple[Any | None, str | None]:
+    rate_gate = getattr(request.app.state, "rate_gate_store", None)
+    config = getattr(request.app.state, "config", None)
+    account_id = getattr(config, "account_id", None) if config is not None else None
+    return rate_gate, account_id
+
+
 def build_router() -> APIRouter:
     router = APIRouter(dependencies=[BearerAuth])
 
@@ -812,6 +824,7 @@ def build_router() -> APIRouter:
             and body.topic_name is not None
         )
 
+        rate_gate, account_id = _rate_gate_and_account(request)
         if is_mass:
             topic_backend = _topic_backend_optional(request)
             if topic_backend is None:
@@ -836,9 +849,15 @@ def build_router() -> APIRouter:
                     ),
                     authorizer=authorizer,
                     sent_registry=sent_message_registry(request),
+                    rate_gate=rate_gate,
+                    account_id=account_id,
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except (BudgetExceededError, AccountSafetyError) as exc:
+                translated = translate_safety_or_budget_error(exc)
+                assert translated is not None
+                raise translated from exc
             except ValueError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -1002,9 +1021,15 @@ def build_router() -> APIRouter:
                     if file_urls
                     else None
                 ),
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except MessageSendPending as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,

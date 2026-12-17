@@ -54,6 +54,7 @@ from telegram_assistant.telegram_client.errors import (
     BudgetExceededError,
     InviteOnlyViolationError,
     PeerFloodAccountError,
+    raise_if_quarantined,
 )
 from telegram_assistant.worker.queue import FloodWaitError
 
@@ -680,11 +681,13 @@ async def _execute_create(
     # request.title), so replays of the same external_ref still match.
     effective_title = f"{request.title}{plugins.title_postfix()}"
 
+    has_enable_forum = hasattr(backend, "enable_forum")
+
     async def _do_create_supergroup() -> int:
         return await backend.create_supergroup(
             title=effective_title,
             about=request.about,
-            enable_topics=enable_topics,
+            enable_topics=False if has_enable_forum else enable_topics,
         )
 
     if pacer is not None:
@@ -694,6 +697,10 @@ async def _execute_create(
         )
     else:
         chat_id = await _do_create_supergroup()
+
+    if enable_topics and has_enable_forum:
+        await _step_pause()
+        await backend.enable_forum(chat_id=chat_id)
 
     skipped: list[dict[str, Any]] = []
 
@@ -1037,6 +1044,10 @@ async def create_group(
     # fail before we create an operation row or touch Telegram.
     for contact in request.contacts:
         normalize_phone(contact.phone)
+
+    # Reject quarantined accounts up front before opening any pending operation
+    # row or touching Telegram.
+    raise_if_quarantined(rate_gate, account_id)
 
     # Group create is gated by WRITE on the destination folder (the place the
     # new chat will land). Checked up front so a denied create never reaches the

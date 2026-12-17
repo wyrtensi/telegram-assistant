@@ -162,6 +162,11 @@ class RateGateStore:
         ``until_ts`` is an epoch timestamp when quarantine expires, or ``None``
         for an indefinite quarantine (e.g. frozen or banned account) until an
         operator explicitly clears it.
+
+        Never shortens an active quarantine: if an existing row has not expired,
+        ``until_ts`` stays ``NULL`` whenever either existing or new is ``NULL``
+        (otherwise ``MAX(existing, new)``), and the existing ``reason`` is
+        preserved whenever the existing quarantine is strictly longer.
         """
         created = float(now) if now is not None else time.time()
         until_val = None if until_ts is None else float(until_ts)
@@ -172,9 +177,41 @@ class RateGateStore:
                 INSERT INTO account_quarantine (account_id, reason, until_ts, created_at)
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(account_id) DO UPDATE SET
-                    reason = excluded.reason,
-                    until_ts = excluded.until_ts,
-                    created_at = excluded.created_at
+                    reason = CASE
+                        WHEN account_quarantine.until_ts IS NOT NULL
+                             AND account_quarantine.until_ts <= excluded.created_at
+                            THEN excluded.reason
+                        WHEN account_quarantine.until_ts IS NULL
+                             AND excluded.until_ts IS NOT NULL
+                            THEN account_quarantine.reason
+                        WHEN account_quarantine.until_ts IS NOT NULL
+                             AND excluded.until_ts IS NOT NULL
+                             AND account_quarantine.until_ts > excluded.until_ts
+                            THEN account_quarantine.reason
+                        ELSE excluded.reason
+                    END,
+                    until_ts = CASE
+                        WHEN account_quarantine.until_ts IS NOT NULL
+                             AND account_quarantine.until_ts <= excluded.created_at
+                            THEN excluded.until_ts
+                        WHEN account_quarantine.until_ts IS NULL
+                             OR excluded.until_ts IS NULL
+                            THEN NULL
+                        ELSE MAX(account_quarantine.until_ts, excluded.until_ts)
+                    END,
+                    created_at = CASE
+                        WHEN account_quarantine.until_ts IS NOT NULL
+                             AND account_quarantine.until_ts <= excluded.created_at
+                            THEN excluded.created_at
+                        WHEN account_quarantine.until_ts IS NULL
+                             AND excluded.until_ts IS NOT NULL
+                            THEN account_quarantine.created_at
+                        WHEN account_quarantine.until_ts IS NOT NULL
+                             AND excluded.until_ts IS NOT NULL
+                             AND account_quarantine.until_ts > excluded.until_ts
+                            THEN account_quarantine.created_at
+                        ELSE excluded.created_at
+                    END
                 """,
                 (account_id, str(reason), until_val, created),
             )

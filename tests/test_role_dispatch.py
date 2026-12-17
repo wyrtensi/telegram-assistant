@@ -249,3 +249,146 @@ async def test_bound_executor_removed_from_role_is_not_reused(role_config,tmp_pa
         raise AssertionError('A withdrawn executor was probed')
     with pytest.raises(RoleAssignmentUnavailable):
         await newer.resolve_role('worker','withdrawn-request',write=True,database_path=db,probe=forbidden_probe)
+
+
+def test_request_fingerprint_strips_secrets_and_secret_str():
+    from pydantic import SecretStr
+
+    from telegram_assistant.telegram_client.roles import (
+        _sanitize_fingerprint_value,
+        request_fingerprint,
+    )
+
+    fp_a = request_fingerprint(
+        "cli",
+        "chats transfer-ownership",
+        {
+            "chat_id": -1001,
+            "user": "@alice",
+            "password": "first-password",
+            "passwd": "p1",
+            "secret": "s1",
+            "access_token": "t1",
+            "api_hash": "h1",
+            "passphrase": "pp1",
+            "authorization": "Bearer abc",
+            "cookie": "sid=1",
+            "credential": "c1",
+            "nested": {
+                "keep": "same",
+                "two_fa_password": "nested-secret-a",
+                "holder": SecretStr("top-secret-a"),
+                "dry_run": True,
+            },
+            "items": [SecretStr("list-secret-a"), {"token": "tok-a", "id": 7}],
+            "dry_run": True,
+        },
+    )
+    fp_b = request_fingerprint(
+        "cli",
+        "chats transfer-ownership",
+        {
+            "chat_id": -1001,
+            "user": "@alice",
+            "password": "different-password",
+            "passwd": "p2",
+            "secret": "s2",
+            "access_token": "t2",
+            "api_hash": "h2",
+            "passphrase": "pp2",
+            "authorization": "Bearer xyz",
+            "cookie": "sid=2",
+            "credential": "c2",
+            "nested": {
+                "keep": "same",
+                "two_fa_password": "nested-secret-b",
+                "holder": SecretStr("top-secret-b"),
+                "dry_run": False,
+            },
+            "items": [SecretStr("list-secret-b"), {"token": "tok-b", "id": 7}],
+            "dry_run": False,
+        },
+    )
+    assert fp_a == fp_b
+
+    sanitized = _sanitize_fingerprint_value(
+        {
+            "password": "raw-secret-value",
+            "nested": {"api_hash": "raw-hash", "value": SecretStr("wrapped-secret")},
+            "keep": "ok",
+        }
+    )
+    assert sanitized == {"nested": {}, "keep": "ok"}
+
+    # Non-secret field differences still change the fingerprint.
+    fp_other = request_fingerprint(
+        "cli",
+        "chats transfer-ownership",
+        {"chat_id": -1002, "user": "@alice", "password": "first-password"},
+    )
+    assert fp_other != fp_a
+
+
+@pytest.mark.asyncio
+async def test_http_role_middleware_strips_secrets_from_intent_hash(role_config, tmp_path):
+    import httpx
+
+    from telegram_assistant.http_api.app import create_app
+
+    app = create_app(role_config, database_path=tmp_path / "http_fp.db")
+
+    class _AuthorizedClient:
+        def __init__(self, path, *args, **kwargs):
+            self.path = path
+
+        async def connect(self):
+            pass
+
+        async def is_user_authorized(self):
+            return True
+
+        async def disconnect(self):
+            pass
+
+    app.state.account_runtime.registry = AccountRegistry(
+        role_config, client_factory=_AuthorizedClient
+    )
+    headers = {
+        "Authorization": f"Bearer {role_config.http.bearer_token}",
+        "X-Telegram-Role": "worker",
+        "X-Telegram-Request-ID": "secret-intent-1",
+    }
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            r1 = await client.post(
+                "/telegram/messages",
+                headers=headers,
+                json={"password": "pw1", "nested": {"token": "t1"}, "dry_run": True},
+            )
+            assert r1.status_code == 422
+            # Same non-secret intent with a different password/token must NOT 409 conflict!
+            r2 = await client.post(
+                "/telegram/messages",
+                headers=headers,
+                json={"password": "pw2", "nested": {"token": "t2"}, "dry_run": False},
+            )
+            assert r2.status_code == 422
+
+            # Non-JSON raw body does not hash the raw secret bytes directly.
+            headers_raw = {**headers, "X-Telegram-Request-ID": "raw-intent-1"}
+            r3 = await client.post(
+                "/telegram/messages",
+                headers={**headers_raw, "Content-Type": "text/plain"},
+                content=b"password=1111",
+            )
+            assert r3.status_code == 422
+            r4 = await client.post(
+                "/telegram/messages",
+                headers={**headers_raw, "Content-Type": "text/plain"},
+                content=b"password=2222",
+            )
+            assert r4.status_code == 422
+    finally:
+        await app.state.account_runtime.disconnect()

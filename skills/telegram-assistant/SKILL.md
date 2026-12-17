@@ -228,6 +228,7 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `accounts` | `set-default` | `write` | Set the default account ID in config (`--id`, `--dry-run`). | `telegram-assistant accounts set-default ...` |
 | `accounts` | `assign-role` | `write` | Assign a routing role to an account (`--id`, `--role`, `--dry-run`). | `telegram-assistant accounts assign-role ...` |
 | `accounts` | `unassign-role` | `write` | Remove a routing role from an account (`--id`, `--role`, `--dry-run`). | `telegram-assistant accounts unassign-role ...` |
+| `accounts` | `clear-quarantine` | `write` | Clear an active SQLite quarantine record after operator-verified recovery (`--id`, `--dry-run`). | `telegram-assistant accounts clear-quarantine ...` |
 | `profile` | `get` | `read` | Read the selected account's identity and username. | `telegram-assistant --account <id> profile get` |
 | `profile` | `set-username` | `write` | Check availability and set username (`--username`, `--dry-run`). | `telegram-assistant --account <id> profile set-username ...` |
 | `profile` | `update` | `write` | Update first name, last name, or bio (`--first-name`, `--last-name`, `--about`, `--dry-run`). | `telegram-assistant --account <id> profile update ...` |

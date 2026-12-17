@@ -777,23 +777,30 @@ async def test_multiaccount_health_is_passive_and_caches_auth_without_get_me(
             events.clear()
 
             # Repeated /health calls use TTL-cached authorization (0 RPCs, 0 get_me)
+            # and omit per-account details on the public unauthenticated endpoint.
             for _ in range(3):
                 resp = await client.get("/health")
                 assert resp.status_code == 200
                 body = resp.json()
                 assert body["telegram_session"] == "partial"
+                assert body["account_count"] == 2
                 assert body["connected_accounts"] == 1
                 assert body["authorized_accounts"] == 1
-                assert body["accounts"]["sales"]["connected"] is True
-                assert body["accounts"]["sales"]["telegram_session"] == SESSION_AUTHORIZED
-                assert body["accounts"]["finance"]["connected"] is False
-                assert body["accounts"]["finance"]["telegram_session"] == SESSION_DISCONNECTED
+                assert body["quarantined_accounts"] == 0
+                assert "accounts" not in body
             assert events == []
+
+            detailed = await app.state.account_runtime.health(include_accounts=True)
+            assert detailed["accounts"]["sales"]["connected"] is True
+            assert detailed["accounts"]["sales"]["telegram_session"] == SESSION_AUTHORIZED
+            assert detailed["accounts"]["finance"]["connected"] is False
+            assert detailed["accounts"]["finance"]["telegram_session"] == SESSION_DISCONNECTED
 
             # Explicit active_probe=True still probes all enabled accounts when requested
             active = await app.state.account_runtime.health(active_probe=True)
             assert active["telegram_session"] == SESSION_AUTHORIZED
             assert active["authorized_accounts"] == 2
+            assert "accounts" not in active
             assert any(op == "connect" and "finance" in path for op, path in events)
     finally:
         await app.state.account_runtime.disconnect()
@@ -841,6 +848,49 @@ async def test_collect_health_passive_mode_does_not_connect(
     assert active.telegram_session == SESSION_AUTHORIZED
     assert connects == 1
     await manager.disconnect()
+
+
+def test_record_quarantine_never_shortens_active_or_indefinite(tmp_path: Path) -> None:
+    store = RateGateStore(tmp_path / "quarantine_monotonic.db")
+
+    # 1. Active indefinite quarantine must NOT be shortened by a finite one.
+    store.record_quarantine("acc1", "account_frozen", until_ts=None, now=1000.0)
+    store.record_quarantine("acc1", "account_peer_flood", until_ts=5000.0, now=1010.0)
+    rec = store.get_quarantine("acc1", now=1020.0)
+    assert rec is not None
+    assert rec["until_ts"] is None
+    assert rec["reason"] == "account_frozen"
+
+    # 2. Active longer finite quarantine must NOT be shortened by a shorter finite one.
+    store.record_quarantine("acc2", "long_peer_flood", until_ts=5000.0, now=1000.0)
+    store.record_quarantine("acc2", "short_peer_flood", until_ts=2000.0, now=1010.0)
+    rec2 = store.get_quarantine("acc2", now=1020.0)
+    assert rec2 is not None
+    assert rec2["until_ts"] == pytest.approx(5000.0)
+    assert rec2["reason"] == "long_peer_flood"
+
+    # 3. Active finite quarantine CAN be extended by a longer finite one.
+    store.record_quarantine("acc2", "longer_peer_flood", until_ts=9000.0, now=1030.0)
+    rec2_ext = store.get_quarantine("acc2", now=1040.0)
+    assert rec2_ext is not None
+    assert rec2_ext["until_ts"] == pytest.approx(9000.0)
+    assert rec2_ext["reason"] == "longer_peer_flood"
+
+    # 4. Active finite quarantine CAN be escalated to indefinite.
+    store.record_quarantine("acc2", "account_banned", until_ts=None, now=1050.0)
+    rec2_indef = store.get_quarantine("acc2", now=1060.0)
+    assert rec2_indef is not None
+    assert rec2_indef["until_ts"] is None
+    assert rec2_indef["reason"] == "account_banned"
+
+    # 5. Expired finite quarantine IS replaced cleanly.
+    store.record_quarantine("acc3", "old_reason", until_ts=1500.0, now=1000.0)
+    assert store.get_quarantine("acc3", now=1600.0) is None
+    store.record_quarantine("acc3", "new_reason", until_ts=2000.0, now=1600.0)
+    rec3 = store.get_quarantine("acc3", now=1650.0)
+    assert rec3 is not None
+    assert rec3["until_ts"] == pytest.approx(2000.0)
+    assert rec3["reason"] == "new_reason"
 
 
 def test_session_import_wal_safety_smoke(tmp_path: Path) -> None:

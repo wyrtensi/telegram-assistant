@@ -160,7 +160,11 @@ async def add_account(
 ) -> dict:
     _validate_id(account_id)
     path = config_path(config)
-    root = Path(accounts_dir or "accounts").expanduser().resolve()
+    root = (
+        Path(accounts_dir).expanduser().resolve()
+        if accounts_dir is not None
+        else (path.parent / "accounts").resolve()
+    )
     destination = root / account_id
     session = destination / "session.session"
     bundle_source = source
@@ -291,6 +295,18 @@ async def add_account(
             except Exception as cleanup_error:
                 raise BaseExceptionGroup("Account import and rollback failed", [original, cleanup_error]) from None
             raise
+        if source is not None:
+            try:
+                from telegram_assistant.health import default_database_path
+                from telegram_assistant.telegram_client.accounts import AccountRegistry
+
+                saved_config = AppConfig.model_validate(data)
+                AccountRegistry(saved_config).clear_quarantine(
+                    account_id,
+                    database_path=default_database_path(saved_config),
+                )
+            except Exception:
+                pass
         return {"status": "added", **result}
 
     if dry_run:
