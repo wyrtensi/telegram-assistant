@@ -1129,6 +1129,13 @@ async def test_webhook_slow_endpoint_does_not_block_fast_endpoint_and_rolls_back
 
     # Fast webhook completes BOTH events in FIFO order while slow webhook is still blocked!
     await asyncio.wait_for(fast_done.wait(), timeout=2.0)
+    await _wait_until(
+        lambda: (
+            len(rows := store.list_webhook_deliveries(webhook_id="fast", limit=10)) == 2
+            and all(r["status"] == "delivered" for r in rows)
+        ),
+        timeout=4.0,
+    )
     assert not task.done()
     assert len(fast_order) == 2
     assert int(fast_order[0]) < int(fast_order[1])
