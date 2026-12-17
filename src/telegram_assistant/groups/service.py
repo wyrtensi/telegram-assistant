@@ -1183,7 +1183,7 @@ async def create_group(
         op = store.mark_needs_review(operation_id, str(exc))
         raise GroupCreateNeedsReview(str(exc)) from exc
     except FloodWaitError as exc:
-        if not side_effect_state["started"] or getattr(exc, "attempts", None) == 0:
+        if not side_effect_state["started"]:
             store.delete_operation(operation_id)
             raise
         # The supergroup is already live on Telegram by the time member

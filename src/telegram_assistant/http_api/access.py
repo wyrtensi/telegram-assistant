@@ -18,6 +18,9 @@ contract is defined in exactly one place.
 
 from __future__ import annotations
 
+import math
+from typing import Any
+
 from fastapi import HTTPException, Request, status
 
 from telegram_assistant.access import AccessDenied, Authorizer
@@ -30,6 +33,7 @@ from telegram_assistant.folders import FolderBackend
 from telegram_assistant.telegram_client.errors import (
     AccountSafetyError,
     BudgetExceededError,
+    PeerFloodAccountError,
 )
 from telegram_assistant.worker.queue import FloodWaitError
 
@@ -154,6 +158,95 @@ def sent_message_registry(request: Request):
     return getattr(request.app.state, "sent_message_registry", None)
 
 
+def _extract_retry_after_seconds(exc: BaseException) -> float:
+    retry_after = getattr(exc, "retry_after_seconds", None)
+    if retry_after is not None:
+        return float(retry_after)
+    return float(getattr(exc, "seconds", 0.0) or 0.0)
+
+
+def translate_flood_wait_http(exc: FloodWaitError) -> HTTPException:
+    """Translate FloodWaitError / PacedFloodWaitError to HTTP 429 with Retry-After."""
+    seconds = _extract_retry_after_seconds(exc)
+    detail: dict[str, Any] = {
+        "error": "flood_wait",
+        "retry_after_seconds": seconds,
+        "message": str(exc),
+    }
+    retry_at = getattr(exc, "retry_at", None)
+    if retry_at is not None:
+        detail["retry_at"] = float(retry_at)
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=detail,
+        headers={"Retry-After": str(max(1, math.ceil(seconds)))},
+    )
+
+
+def translate_rate_limited_error(exc: FloodWaitError) -> HTTPException:
+    """Translate FloodWaitError / PacedFloodWaitError to HTTP 429 (``rate_limited``)."""
+    seconds = _extract_retry_after_seconds(exc)
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail={
+            "error": "rate_limited",
+            "retry_after_seconds": seconds,
+            "detail": str(exc),
+        },
+        headers={"Retry-After": str(max(1, math.ceil(seconds)))},
+    )
+
+
+def translate_safety_or_budget_error(exc: Exception) -> HTTPException | None:
+    """Translate safety/budget/invite-only domain errors into structured HTTP responses."""
+    from telegram_assistant.groups.service import InviteOnlyViolationError
+
+    if isinstance(exc, InviteOnlyViolationError):
+        return HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "error": "invite_only_violation",
+                "message": str(exc),
+            },
+        )
+    if isinstance(exc, BudgetExceededError):
+        retry_after = max(1, math.ceil(float(exc.retry_after_seconds)))
+        return HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "error": "budget_exceeded",
+                "scope": exc.scope,
+                "window": exc.window,
+                "limit": exc.limit,
+                "retry_after_seconds": exc.retry_after_seconds,
+                "message": str(exc),
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+    if isinstance(exc, AccountSafetyError):
+        headers = (
+            {"Retry-After": str(max(1, math.ceil(exc.quarantine_seconds)))}
+            if exc.quarantine_seconds is not None
+            else None
+        )
+        status_code = (
+            status.HTTP_429_TOO_MANY_REQUESTS
+            if isinstance(exc, PeerFloodAccountError)
+            else status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+        return HTTPException(
+            status_code=status_code,
+            detail={
+                "error": exc.code,
+                "account_id": exc.account_id,
+                "quarantine_seconds": exc.quarantine_seconds,
+                "message": str(exc),
+            },
+            headers=headers,
+        )
+    return None
+
+
 async def resolve_entity_chat_id(
     request: Request,
     entity: str | int,
@@ -180,24 +273,13 @@ async def resolve_entity_chat_id(
         assert translated is not None  # noqa: S101 - both branches handled above
         raise translated from exc
     except (BudgetExceededError, AccountSafetyError) as exc:
-        from telegram_assistant.http_api.groups import translate_safety_or_budget_error
-
         translated = translate_safety_or_budget_error(exc)
         assert translated is not None  # noqa: S101
         raise translated from exc
     except FloodWaitError as exc:
         if not translate_flood_wait:
             raise
-        seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "error": "flood_wait",
-                "retry_after_seconds": seconds,
-                "message": str(exc),
-            },
-            headers={"Retry-After": str(int(max(1, round(seconds))))},
-        ) from exc
+        raise translate_flood_wait_http(exc) from exc
     return resolved.chat_id
 
 
@@ -210,4 +292,7 @@ __all__ = [
     "sent_message_registry",
     "translate_access_error",
     "translate_entity_error",
+    "translate_flood_wait_http",
+    "translate_rate_limited_error",
+    "translate_safety_or_budget_error",
 ]

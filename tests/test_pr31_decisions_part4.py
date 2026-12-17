@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -46,7 +47,6 @@ from telegram_assistant.topics import (
     create_topic,
     delete_topic,
 )
-from telegram_assistant.worker.queue import FloodWaitError
 from tests.test_dry_run_contract import assert_dry_run_envelope
 
 EXPECTED_RESTRICT_FIELDS = (
@@ -637,31 +637,47 @@ def test_decision9_topics_delete_force_and_decision2_create_topic_flood_wait(
     assert res_cli.exit_code == 0, res_cli.output
     assert json.loads(res_cli.output)["deleted"] is True
 
-    # Decision #2: FloodWaitError with attempts==0 deletes operation row & returns HTTP 429 + Retry-After
-    be.raise_on_create = PacedFloodWaitError(
-        18.0, retry_after_seconds=22.0, retry_at=time.time() + 22.0, attempts=0
+    # Decision #2: pre-side-effect PacedFloodWaitError (e.g. during entity resolution)
+    # leaves no operation row & returns HTTP 429 + Retry-After, so retry succeeds.
+    class _FloodResolver:
+        def __init__(self, exc: Exception | None = None) -> None:
+            self.exc = exc
+
+        async def resolve(self, ref: Any) -> Any:
+            if self.exc is not None:
+                raise self.exc
+            return SimpleNamespace(chat_id=-1001)
+
+    flood_resolver = _FloodResolver(
+        PacedFloodWaitError(
+            18.0, retry_after_seconds=22.0, retry_at=time.time() + 22.0, attempts=0
+        )
     )
+    app.state.resolver_factory = lambda _r: flood_resolver
     r_429 = http_client.post(
         "/telegram/topics",
-        json={"telegram_chat_id": -1001, "topic_name": "Retryable", "external_ref": "ext-2"},
+        json={"entity": "@client_chat", "topic_name": "Retryable", "external_ref": "ext-2"},
         headers=hdr,
     )
     assert r_429.status_code == 429
     assert r_429.headers["Retry-After"] == "22"
     assert r_429.json()["detail"]["error"] == "flood_wait"
+    assert store.find_by_idempotency_key("topic_create:external_ref=ext-2") is None
 
-    # Operation row was deleted, so retrying with same external_ref succeeds instead of needs_review!
-    be.raise_on_create = None
+    # No operation row was left behind, so retrying with same external_ref succeeds!
+    flood_resolver.exc = None
     r_ok = http_client.post(
         "/telegram/topics",
-        json={"telegram_chat_id": -1001, "topic_name": "Retryable", "external_ref": "ext-2"},
+        json={"entity": "@client_chat", "topic_name": "Retryable", "external_ref": "ext-2"},
         headers=hdr,
     )
     assert r_ok.status_code == 200
     assert r_ok.json()["telegram_topic_id"] == 101
 
-    # Whereas bare FloodWaitError after side_effect_started=True still marks needs_review
-    be.raise_on_create = FloodWaitError(9.0)
+    # Whereas any FloodWaitError (even attempts==0) after side_effect_started=True marks needs_review
+    be.raise_on_create = PacedFloodWaitError(
+        9.0, retry_after_seconds=14.0, retry_at=time.time() + 14.0, attempts=0
+    )
 
     async def _run_needs_review() -> None:
         with pytest.raises(TopicCreateNeedsReview):
@@ -674,6 +690,9 @@ def test_decision9_topics_delete_force_and_decision2_create_topic_flood_wait(
             )
 
     asyncio.run(_run_needs_review())
+    op_after = store.find_by_idempotency_key("topic_create:external_ref=ext-3")
+    assert op_after is not None
+    assert op_after.status.value == "needs_review"
 
 
 # ---------------------------------------------------------------------------

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
@@ -448,6 +449,70 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         except Exception as exc:
             _raise_from_exception(exc)
 
+    def _is_self_entity_ref(entity: str | int | None) -> bool:
+        return isinstance(entity, str) and entity.strip().lower() in {"me", "self"}
+
+    async def _resolve_self_user_id(request: Any, backend: Any) -> int | None:
+        cfg = getattr(request.app.state, "config", None)
+        tg_cfg = getattr(cfg, "telegram", None) if cfg is not None else None
+        cfg_uid = getattr(tg_cfg, "user_id", None) if tg_cfg is not None else None
+        if isinstance(cfg_uid, int) and not isinstance(cfg_uid, bool):
+            return int(cfg_uid)
+        rate_gate = getattr(request.app.state, "rate_gate_store", None)
+        account_id = getattr(cfg, "account_id", None) if cfg is not None else None
+        target_account = account_id or "default"
+        if rate_gate is not None and hasattr(rate_gate, "list_account_identities"):
+            try:
+                for row in rate_gate.list_account_identities():
+                    if row.get("account_id") == target_account:
+                        uid = row.get("user_id")
+                        if isinstance(uid, int) and not isinstance(uid, bool):
+                            return int(uid)
+            except Exception:
+                pass
+        client = getattr(backend, "_client", None)
+        if client is None:
+            manager = getattr(request.app.state, "session_manager", None)
+            if manager is not None and callable(getattr(manager, "get_client", None)):
+                try:
+                    client = await manager.get_client()
+                except Exception:
+                    client = None
+        get_me = getattr(client, "get_me", None) if client is not None else None
+        if callable(get_me):
+            try:
+                me = await get_me()
+                me_id = getattr(me, "id", None)
+                if isinstance(me_id, int) and not isinstance(me_id, bool):
+                    return int(me_id)
+            except Exception:
+                pass
+        return None
+
+    def _check_self_story_scope(
+        request: Any,
+        *,
+        telegram_chat_id: int | None,
+        entity: str | int | None,
+    ) -> Callable[[int | None, Any], Awaitable[None]]:
+        if telegram_chat_id is None and (
+            entity is None
+            or (isinstance(entity, str) and not entity.strip())
+            or _is_self_entity_ref(entity)
+        ):
+            _require_mcp_scope(MCP_ADMIN_SCOPE)
+
+        async def _before_mutate(peer_id: int | None, backend: Any) -> None:
+            if peer_id is None:
+                _require_mcp_scope(MCP_ADMIN_SCOPE)
+                return
+            if peer_id > 0:
+                self_uid = await _resolve_self_user_id(request, backend)
+                if self_uid is not None and peer_id == self_uid:
+                    _require_mcp_scope(MCP_ADMIN_SCOPE)
+
+        return _before_mutate
+
     @account_tool(
         name="telegram_stories_send",
         annotations=WRITE_NONDESTRUCTIVE,
@@ -467,12 +532,12 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
     ) -> dict[str, Any]:
         """Publish a photo or video story from base64 data or http(s) URL. Account-level stories require telegram:admin scope."""
         try:
-            if telegram_chat_id is None and (
-                entity is None or (isinstance(entity, str) and not entity.strip())
-            ):
-                _require_mcp_scope(MCP_ADMIN_SCOPE)
+            req = _request(provider)
+            before_mutate = _check_self_story_scope(
+                req, telegram_chat_id=telegram_chat_id, entity=entity
+            )
             return await run_stories_action(
-                _request(provider),  # type: ignore[arg-type]
+                req,  # type: ignore[arg-type]
                 "send",
                 {
                     "file_base64": file_base64,
@@ -486,6 +551,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
                     "telegram_chat_id": telegram_chat_id,
                     "entity": entity,
                 },
+                before_mutate=before_mutate,
             )
         except Exception as exc:
             _raise_from_exception(exc)
@@ -502,18 +568,19 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
     ) -> dict[str, Any]:
         """Delete one or more published stories for the selected account or a channel. Account-level stories require telegram:admin scope."""
         try:
-            if telegram_chat_id is None and (
-                entity is None or (isinstance(entity, str) and not entity.strip())
-            ):
-                _require_mcp_scope(MCP_ADMIN_SCOPE)
+            req = _request(provider)
+            before_mutate = _check_self_story_scope(
+                req, telegram_chat_id=telegram_chat_id, entity=entity
+            )
             return await run_stories_action(
-                _request(provider),  # type: ignore[arg-type]
+                req,  # type: ignore[arg-type]
                 "delete",
                 {
                     "story_ids": story_ids,
                     "telegram_chat_id": telegram_chat_id,
                     "entity": entity,
                 },
+                before_mutate=before_mutate,
             )
         except Exception as exc:
             _raise_from_exception(exc)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
@@ -49,15 +48,18 @@ from telegram_assistant.http_api.access import (
     build_authorizer,
     resolve_entity_chat_id,
     translate_access_error,
+    translate_flood_wait_http,
+    translate_rate_limited_error,
+    translate_safety_or_budget_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.http_api.members import _build_member_pacer
 from telegram_assistant.messages.pacing import Pacer
 from telegram_assistant.observability.logging import get_logger
 from telegram_assistant.persistence.store import OperationStore
 from telegram_assistant.telegram_client.errors import (
     AccountSafetyError,
     BudgetExceededError,
-    PeerFloodAccountError,
 )
 from telegram_assistant.worker.queue import FloodWaitError
 
@@ -194,76 +196,6 @@ def _build_group_pacer(request: Request) -> Pacer | None:
     )
 
 
-def translate_rate_limited_error(exc: FloodWaitError) -> HTTPException:
-    """Translate FloodWaitError / PacedFloodWaitError to HTTP 429 with Retry-After."""
-    retry_after = getattr(exc, "retry_after_seconds", None)
-    seconds = float(
-        retry_after if retry_after is not None else (getattr(exc, "seconds", 0.0) or 0.0)
-    )
-    return HTTPException(
-        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        detail={
-            "error": "rate_limited",
-            "retry_after_seconds": seconds,
-            "detail": str(exc),
-        },
-        headers={"Retry-After": str(max(1, math.ceil(seconds)))},
-    )
-
-
-def translate_safety_or_budget_error(exc: Exception) -> HTTPException | None:
-    """Translate safety/budget/invite-only domain errors into structured HTTP responses."""
-    if isinstance(exc, InviteOnlyViolationError):
-        return HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail={
-                "error": "invite_only_violation",
-                "message": str(exc),
-            },
-        )
-    if isinstance(exc, BudgetExceededError):
-        retry_after = max(1, int(round(exc.retry_after_seconds)))
-        return HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "error": "budget_exceeded",
-                "scope": exc.scope,
-                "window": exc.window,
-                "limit": exc.limit,
-                "retry_after_seconds": exc.retry_after_seconds,
-                "message": str(exc),
-            },
-            headers={"Retry-After": str(retry_after)},
-        )
-    if isinstance(exc, PeerFloodAccountError):
-        headers = (
-            {"Retry-After": str(int(max(1, exc.quarantine_seconds)))}
-            if exc.quarantine_seconds is not None
-            else None
-        )
-        return HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "error": exc.code,
-                "account_id": exc.account_id,
-                "quarantine_seconds": exc.quarantine_seconds,
-                "message": str(exc),
-            },
-            headers=headers,
-        )
-    if isinstance(exc, AccountSafetyError):
-        return HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "error": exc.code,
-                "account_id": exc.account_id,
-                "quarantine_seconds": exc.quarantine_seconds,
-                "message": str(exc),
-            },
-        )
-    return None
-
-
 def _backends_or_503(
     request: Request,
 ) -> tuple[GroupBackend, FolderBackend | None]:
@@ -353,16 +285,7 @@ async def _resolve_rename_chat_id(body: GroupRenameBody, request: Request) -> in
         assert translated is not None
         raise translated from exc
     except FloodWaitError as exc:
-        seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "error": "flood_wait",
-                "retry_after_seconds": seconds,
-                "message": str(exc),
-            },
-            headers={"Retry-After": str(int(max(1, round(seconds))))},
-        ) from exc
+        raise translate_flood_wait_http(exc) from exc
     return chat.chat_id
 
 
@@ -531,10 +454,7 @@ def build_router() -> APIRouter:
                 detail={"error": "previous_attempt_failed", "message": str(exc)},
             ) from exc
         except FloodWaitError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail={"error": "needs_review", "message": str(exc)},
-            ) from exc
+            raise translate_flood_wait_http(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -566,10 +486,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail={"error": "needs_review", "message": str(exc)},
-            ) from exc
+            raise translate_flood_wait_http(exc) from exc
         return {"chat_id": chat_id, "layout": layout}
 
     @router.post("/groups/backfill-admins")
@@ -589,7 +506,7 @@ def build_router() -> APIRouter:
             member_list_factory(request) if member_list_factory is not None else None
         )
         authorizer = build_authorizer(request, folder_backend=folder_backend)
-        pacer = _build_group_pacer(request)
+        pacer = _build_member_pacer(request)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None)
         domain_request = BackfillReserveAdminsRequest(
@@ -620,15 +537,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": "flood_wait",
-                    "retry_after_seconds": float(getattr(exc, "seconds", 0.0) or 0.0),
-                    "message": str(exc),
-                },
-                headers={"Retry-After": str(int(max(1, round(float(getattr(exc, "seconds", 0.0) or 0.0)))))},
-            ) from exc
+            raise translate_flood_wait_http(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -653,7 +562,7 @@ def build_router() -> APIRouter:
             member_list_factory(request) if member_list_factory is not None else None
         )
         authorizer = build_authorizer(request, folder_backend=folder_backend)
-        pacer = _build_group_pacer(request)
+        pacer = _build_member_pacer(request)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None)
         domain_request = BackfillReserveBotsRequest(
@@ -685,16 +594,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": "flood_wait",
-                    "retry_after_seconds": seconds,
-                    "message": str(exc),
-                },
-                headers={"Retry-After": str(int(max(1, round(seconds))))},
-            ) from exc
+            raise translate_flood_wait_http(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -746,10 +646,7 @@ def build_router() -> APIRouter:
                 detail={"error": "previous_attempt_failed", "message": str(exc)},
             ) from exc
         except FloodWaitError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail={"error": "needs_review", "message": str(exc)},
-            ) from exc
+            raise translate_flood_wait_http(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

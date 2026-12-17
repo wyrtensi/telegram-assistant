@@ -211,9 +211,11 @@ def test_http_get_layout_returns_502_on_flood_wait(minimal_config_yaml: str) -> 
         params={"chat_id": -300},
         headers={"Authorization": "Bearer secret_token"},
     )
-    assert resp.status_code == 502, resp.text
+    assert resp.status_code == 429, resp.text
     detail = resp.json()["detail"]
-    assert detail["error"] == "needs_review"
+    assert detail["error"] == "flood_wait"
+    assert detail["retry_after_seconds"] == 12.0
+    assert resp.headers["Retry-After"] == "12"
 
 
 # ---------------------------------------------------------------------------

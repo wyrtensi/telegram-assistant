@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 import tempfile
 from datetime import datetime
@@ -28,12 +27,11 @@ from telegram_assistant.http_api.access import (
     resolve_entity_chat_id,
     sent_message_registry,
     translate_access_error,
-)
-from telegram_assistant.http_api.auth import BearerAuth
-from telegram_assistant.http_api.groups import (
+    translate_flood_wait_http,
     translate_rate_limited_error,
     translate_safety_or_budget_error,
 )
+from telegram_assistant.http_api.auth import BearerAuth
 from telegram_assistant.messages import (
     AttachmentError,
     Base64Attachment,
@@ -76,7 +74,6 @@ from telegram_assistant.messages import (
     normalize_search_range,
     pin_message,
     resolve_schedule_at,
-    retry_after_details,
     search_messages,
     send_message,
     set_message_reaction,
@@ -99,22 +96,8 @@ from telegram_assistant.worker.queue import FloodWaitError
 
 
 def _translate_flood_wait(exc: FloodWaitError) -> HTTPException:
-    """Map FLOOD_WAIT to 502, adding retry-after when pacing supplies it.
-
-    A paced pin/unpin that exhausted its retry budget knows *when* the caller
-    may try again; that lands both in the JSON detail and in the standard
-    ``Retry-After`` header so plain HTTP clients see it too.
-    """
-    detail: dict[str, Any] = {"error": "needs_review", "message": str(exc)}
-    retry = retry_after_details(exc)
-    if retry is None:
-        return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
-    detail.update(retry)
-    return HTTPException(
-        status_code=status.HTTP_502_BAD_GATEWAY,
-        detail=detail,
-        headers={"Retry-After": str(int(math.ceil(retry["retry_after_seconds"])))},
-    )
+    """Map FLOOD_WAIT to HTTP 429 with Retry-After and retry_after_seconds."""
+    return translate_flood_wait_http(exc)
 
 
 def _build_pin_pacer(request: Request) -> Pacer:

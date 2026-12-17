@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
+import time
 from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import datetime
@@ -169,6 +171,7 @@ from telegram_assistant.http_api.members import (
     _member_backend_or_503,
     _member_list_backend_or_503,
     _member_remove_backend_or_503,
+    _protected_users_for_request,
     translate_member_error,
 )
 from telegram_assistant.http_api.members import (
@@ -282,7 +285,6 @@ from telegram_assistant.members import (
     bulk_add_members,
     bulk_remove_members,
     list_members,
-    protected_user_set,
 )
 from telegram_assistant.members.service import (
     ProtectedAccountError,
@@ -582,9 +584,20 @@ def _raise_from_exception(exc: Exception) -> NoReturn:
             status_code=status.HTTP_404_NOT_FOUND,
             message=str(exc),
         )
-    if isinstance(exc, FolderPeerFailureError | FloodWaitError):
-        # A paced pin/unpin that ran out of retries knows when to come back —
-        # pass that through so the client can schedule instead of guessing.
+    if isinstance(exc, FloodWaitError):
+        retry_after = getattr(exc, "retry_after_seconds", None) or getattr(
+            exc, "seconds", None
+        )
+        fw_detail = retry_after_details(exc) or {}
+        if retry_after is not None:
+            fw_detail["retry_after_seconds"] = float(retry_after)
+        _raise_tool_error(
+            code="rate_limited",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            message=str(exc),
+            detail=fw_detail or None,
+        )
+    if isinstance(exc, FolderPeerFailureError):
         _raise_tool_error(
             code="needs_review",
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -1255,6 +1268,84 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             admin_tool = operation_tool or name == "telegram_profile_set_username"
             annotations = options.get("annotations")
             write = annotations is not None and annotations.readOnlyHint is False
+            is_mutating_tool = (
+                not getattr(annotations, "readOnlyHint", False)
+                and not local_tool
+                and name != "telegram_messages_download"
+            )
+
+            def _quarantine_from_store(store_obj: Any, target_account: str) -> dict[str, Any] | None:
+                if store_obj is None:
+                    return None
+                get_fn = getattr(store_obj, "get_quarantine", None)
+                if not callable(get_fn):
+                    return None
+                try:
+                    return get_fn(target_account)
+                except Exception:
+                    return None
+
+            def _find_quarantine(
+                target_account: str,
+                *,
+                root: Any,
+                runtime: Any,
+                registry: Any,
+                state: Any = None,
+            ) -> dict[str, Any] | None:
+                for candidate_state in (root, state):
+                    if candidate_state is None:
+                        continue
+                    record = _quarantine_from_store(
+                        getattr(candidate_state, "rate_gate_store", None),
+                        target_account,
+                    )
+                    if record is not None:
+                        return record
+                apps_map = getattr(runtime, "_apps", None) if runtime is not None else None
+                if isinstance(apps_map, dict):
+                    child_app = apps_map.get(target_account)
+                    if child_app is not None:
+                        record = _quarantine_from_store(
+                            getattr(getattr(child_app, "state", None), "rate_gate_store", None),
+                            target_account,
+                        )
+                        if record is not None:
+                            return record
+                get_reg = getattr(registry, "get_quarantine", None) if registry is not None else None
+                if callable(get_reg):
+                    try:
+                        return get_reg(
+                            target_account,
+                            database_path=getattr(runtime, "database_path", None),
+                        )
+                    except Exception:
+                        return None
+                return None
+
+            def _raise_if_quarantined(target_account: str, record: dict[str, Any] | None) -> None:
+                if record is None:
+                    return
+                until_ts = record.get("until_ts")
+                retry_after = (
+                    max(1, int(math.ceil(float(until_ts) - time.time())))
+                    if until_ts is not None
+                    else None
+                )
+                reason = str(record.get("reason") or "quarantined")
+                detail: dict[str, Any] = {
+                    "error": "account_quarantined",
+                    "account_id": target_account,
+                    "reason": reason,
+                }
+                if retry_after is not None:
+                    detail["retry_after_seconds"] = retry_after
+                _raise_tool_error(
+                    code="account_quarantined",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    message=f"Account '{target_account}' is quarantined: {reason}",
+                    detail=detail,
+                )
 
             @wraps(function)
             async def selected_call(*args, account_id=None, role=None, request_id=None, **kwargs):
@@ -1265,6 +1356,11 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                         _require_mcp_scope(MCP_ADMIN_SCOPE)
                     config = root.config
                     runtime = getattr(root, "account_runtime", None)
+                    bound = None
+                    if write or is_mutating_tool:
+                        bound = signature.bind(*args, **kwargs)
+                        bound.apply_defaults()
+                    is_dry_run = bound is not None and bound.arguments.get("dry_run") is True
                     if account_id is not None and (role is not None or request_id is not None):
                         raise RoleSelectionError("account_id is mutually exclusive with role and request_id")
                     if request_id is not None and role is None and not operation_tool:
@@ -1279,9 +1375,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                             selected = assignment.account_id
                         else:
                             fingerprint = None
-                            if write and request_id is not None:
-                                bound = signature.bind(*args, **kwargs)
-                                bound.apply_defaults()
+                            if write and request_id is not None and bound is not None:
                                 fingerprint = request_fingerprint("mcp", name, bound.arguments)
                             selected = await runtime.resolve_role(
                                 role, request_id, write=write, fingerprint=fingerprint
@@ -1293,8 +1387,19 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                             )
                         selected, _ = resolve_account(config, account_id)
 
-                    # Keep injected single-account backends and their lifecycle intact.
                     registry = getattr(runtime, "registry", None)
+                    if is_mutating_tool and not is_dry_run and role is None and request_id is None:
+                        _raise_if_quarantined(
+                            selected,
+                            _find_quarantine(
+                                selected,
+                                root=root,
+                                runtime=runtime,
+                                registry=registry,
+                            ),
+                        )
+
+                    # Keep injected single-account backends and their lifecycle intact.
                     if has_account_registry(config) or (
                         registry is not None and has_account_registry(registry.config)
                     ):
@@ -1306,6 +1411,14 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                             state = await runtime.get_state(selected)
                     else:
                         state = root
+                    if is_mutating_tool and not is_dry_run and role is None and request_id is None:
+                        _raise_if_quarantined(
+                            selected,
+                            _quarantine_from_store(
+                                getattr(state, "rate_gate_store", None),
+                                selected,
+                            ),
+                        )
                     token = _selected_state.set(state)
                     try:
                         result = await function(*args, **kwargs)
@@ -2591,13 +2704,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 request=request,  # type: ignore[arg-type]
             )
             if not body.force:
-                config = getattr(request.app.state, "config", None)
-                if config is not None and getattr(config, "telegram", None) is not None:
-                    protected = protected_user_set(
-                        config=config.telegram,
-                        plugins=request.app.state.plugin_registry,
-                        extra_protected=getattr(request.app.state, "extra_protected_accounts", None),
-                    )
+                protected = _protected_users_for_request(request)  # type: ignore[arg-type]
+                if protected:
                     blocked: list[str] = []
                     for item in body.items:
                         try:
@@ -2947,7 +3055,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 else None
             )
             authorizer = build_authorizer(request, folder_backend=folder_backend)  # type: ignore[arg-type]
-            pacer = _build_group_pacer(request)  # type: ignore[arg-type]
+            pacer = _build_member_pacer(request)  # type: ignore[arg-type]
             rate_gate = getattr(request.app.state, "rate_gate_store", None)
             account_id = getattr(config, "account_id", None)
             result = await backfill_reserve_admins(
@@ -3439,22 +3547,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             config = getattr(request.app.state, "config", None)
             rate_gate = getattr(request.app.state, "rate_gate_store", None)
             account_id = getattr(config, "account_id", None) if config is not None else None
-            extra_protected = getattr(
-                request.app.state, "extra_protected_accounts", None
-            )
-            protected = (
-                protected_user_set(
-                    config=config.telegram,
-                    plugins=getattr(request.app.state, "plugin_registry", None),
-                    extra_protected=extra_protected,
-                )
-                if config is not None and getattr(config, "telegram", None) is not None
-                else (
-                    protected_user_set(config=None, extra_protected=extra_protected)
-                    if extra_protected
-                    else set()
-                )
-            )
+            protected = _protected_users_for_request(request)  # type: ignore[arg-type]
             authorizer = build_authorizer(
                 request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
             )
@@ -3569,22 +3662,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             config = getattr(request.app.state, "config", None)
             rate_gate = getattr(request.app.state, "rate_gate_store", None)
             account_id = getattr(config, "account_id", None) if config is not None else None
-            extra_protected = getattr(
-                request.app.state, "extra_protected_accounts", None
-            )
-            protected = (
-                protected_user_set(
-                    config=config.telegram,
-                    plugins=getattr(request.app.state, "plugin_registry", None),
-                    extra_protected=extra_protected,
-                )
-                if config is not None and getattr(config, "telegram", None) is not None
-                else (
-                    protected_user_set(config=None, extra_protected=extra_protected)
-                    if extra_protected
-                    else set()
-                )
-            )
+            protected = _protected_users_for_request(request)  # type: ignore[arg-type]
             authorizer = build_authorizer(
                 request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
             )
@@ -4494,22 +4572,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             config = getattr(request.app.state, "config", None)
             rate_gate = getattr(request.app.state, "rate_gate_store", None)
             account_id = getattr(config, "account_id", None) if config is not None else None
-            extra_protected = getattr(
-                request.app.state, "extra_protected_accounts", None
-            )
-            protected = (
-                protected_user_set(
-                    config=config.telegram,
-                    plugins=getattr(request.app.state, "plugin_registry", None),
-                    extra_protected=extra_protected,
-                )
-                if config is not None and getattr(config, "telegram", None) is not None
-                else (
-                    protected_user_set(config=None, extra_protected=extra_protected)
-                    if extra_protected
-                    else set()
-                )
-            )
+            protected = _protected_users_for_request(request)  # type: ignore[arg-type]
             authorizer = build_authorizer(
                 request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
             )
@@ -4575,7 +4638,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 else None
             )
             authorizer = build_authorizer(request, folder_backend=folder_backend)  # type: ignore[arg-type]
-            pacer = _build_group_pacer(request)  # type: ignore[arg-type]
+            pacer = _build_member_pacer(request)  # type: ignore[arg-type]
             rate_gate = getattr(request.app.state, "rate_gate_store", None)
             account_id = getattr(config, "account_id", None)
             result = await backfill_reserve_bots(

@@ -15,9 +15,10 @@ from telegram_assistant.http_api.access import (
     resolver_optional,
     translate_access_error,
     translate_entity_error,
+    translate_flood_wait_http,
+    translate_safety_or_budget_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
-from telegram_assistant.http_api.groups import translate_safety_or_budget_error
 from telegram_assistant.invites import (
     InviteBackend,
     TelethonInviteBackend,
@@ -148,20 +149,12 @@ def _build_invite_pacer(request: Request) -> Pacer | None:
         min_interval_seconds=min_interval,
         jitter_ratio=jitter_ratio,
         daily_limit=daily_limit,
+        max_inline_wait_seconds=10.0,
     )
 
 
 def _translate_flood_wait(exc: FloodWaitError) -> HTTPException:
-    seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-    return HTTPException(
-        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        detail={
-            "error": "flood_wait",
-            "retry_after_seconds": seconds,
-            "message": str(exc),
-        },
-        headers={"Retry-After": str(int(max(1, round(seconds))))},
-    )
+    return translate_flood_wait_http(exc)
 
 
 def _handle_domain_error(exc: Exception) -> HTTPException:

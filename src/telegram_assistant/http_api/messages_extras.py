@@ -24,6 +24,7 @@ from telegram_assistant.http_api.access import (
     build_authorizer,
     resolve_entity_chat_id,
     translate_access_error,
+    translate_flood_wait_http,
 )
 from telegram_assistant.http_api.auth import BearerAuth
 from telegram_assistant.messages import (
@@ -234,10 +235,7 @@ def _map_error(exc: Exception) -> HTTPException:
     if isinstance(exc, TranscriptionUnavailableError):
         return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     if isinstance(exc, FloodWaitError):
-        return HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={"error": "flood_wait", "message": str(exc)},
-        )
+        return translate_flood_wait_http(exc)
     return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
 

@@ -32,9 +32,38 @@ from telegram_assistant.telegram_client.roles import (
 from telegram_assistant.telegram_client.session import SessionLockError
 from telegram_assistant.worker.queue import FloodWaitError
 
+_READ_ONLY_POST_PATHS = frozenset(
+    {
+        "/telegram/invites/check",
+        "/telegram/messages/download",
+        "/telegram/messages/transcribe",
+    }
+)
+
 
 async def _const_async(value: str) -> str:
     return value
+
+
+async def _read_dry_run_and_replay(request: Request, receive):
+    """Read request body once, check ``dry_run is True``, and return a replay receiver."""
+    body = await request.body()
+    is_dry_run = False
+    try:
+        parsed = json.loads(body) if body else None
+        if isinstance(parsed, dict) and parsed.get("dry_run") is True:
+            is_dry_run = True
+    except (ValueError, UnicodeError):
+        pass
+
+    async def replay_body():
+        nonlocal body
+        if body is None:
+            return await receive()
+        data, body = body, None
+        return {"type": "http.request", "body": data, "more_body": False}
+
+    return is_dry_run, replay_body
 
 
 class AccountRuntime:
@@ -394,6 +423,8 @@ class AccountDispatchMiddleware:
         request_id = request.headers.get("X-Telegram-Request-ID")
         runtime = self.parent.state.account_runtime
         is_mutating = request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
+        normalized_path = path.rstrip("/") or "/"
+        check_quarantine = is_mutating and normalized_path not in _READ_ONLY_POST_PATHS
         if (
             not has_account_registry(self.parent.state.config)
             and not has_account_registry(runtime.registry.config)
@@ -401,7 +432,7 @@ class AccountDispatchMiddleware:
             and role is None
             and request_id is None
         ):
-            if is_mutating:
+            if check_quarantine:
                 selected_legacy = getattr(self.parent.state.config, "account_id", None) or "default"
                 quarantine = await self._active_quarantine(runtime, selected_legacy)
                 if quarantine is not None:
@@ -414,9 +445,15 @@ class AccountDispatchMiddleware:
                             headers=exc.headers,
                         )(scope, receive, send)
                         return
-                    await self._quarantine_response(selected_legacy, quarantine)(
-                        scope, receive, send
+                    is_dry_run, replay_receive = await _read_dry_run_and_replay(
+                        request, receive
                     )
+                    if not is_dry_run:
+                        await self._quarantine_response(selected_legacy, quarantine)(
+                            scope, receive, send
+                        )
+                        return
+                    await self.app(scope, replay_receive, send)
                     return
             await self.app(scope, receive, send)
             return
@@ -475,13 +512,18 @@ class AccountDispatchMiddleware:
             else:
                 selected, _ = runtime.registry.resolve(account_id)
                 child_receive = receive
-                if is_mutating:
+                if check_quarantine:
                     quarantine = await self._active_quarantine(runtime, selected)
                     if quarantine is not None:
-                        await self._quarantine_response(selected, quarantine)(
-                            scope, receive, send
+                        is_dry_run, replay_receive = await _read_dry_run_and_replay(
+                            request, receive
                         )
-                        return
+                        if not is_dry_run:
+                            await self._quarantine_response(selected, quarantine)(
+                                scope, receive, send
+                            )
+                            return
+                        child_receive = replay_receive
             child = await runtime.get_app(selected, connect=role is None)
         except RoleSelectionError as exc:
             await JSONResponse({"detail": exc.detail()}, status_code=exc.status_code)(
@@ -489,9 +531,15 @@ class AccountDispatchMiddleware:
             )
             return
         except FloodWaitError as exc:
+            retry_after = float(
+                getattr(exc, "retry_after_seconds", None)
+                or getattr(exc, "seconds", 0.0)
+                or 0.0
+            )
             await JSONResponse(
-                {"detail": {"error": "flood_wait", "retry_after_seconds": exc.seconds}},
+                {"detail": {"error": "flood_wait", "retry_after_seconds": retry_after}},
                 status_code=429,
+                headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
             )(scope, receive, send)
             return
         except AccountSelectionError as exc:

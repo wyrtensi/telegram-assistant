@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from telegram_assistant.access import AccessDenied
 from telegram_assistant.folders import FolderBackend
@@ -15,9 +15,10 @@ from telegram_assistant.http_api.access import (
     build_authorizer,
     resolve_entity_chat_id,
     translate_access_error,
+    translate_flood_wait_http,
+    translate_safety_or_budget_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
-from telegram_assistant.http_api.groups import translate_safety_or_budget_error
 from telegram_assistant.http_api.topics import _resolve_chat_id_generic
 from telegram_assistant.members import (
     DEFAULT_MEMBER_LIST_LIMIT,
@@ -146,6 +147,7 @@ _RESTRICT_POLARITY_DESC = (
 
 
 class MemberRestrictBody(_MemberModerationBaseBody):
+    model_config = ConfigDict(extra="forbid")
     until_date: datetime | int | None = None
     restrict_send_messages: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
     restrict_send_media: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
@@ -263,6 +265,41 @@ def _folder_backend_optional(request: Request) -> FolderBackend | None:
     return factory(request)
 
 
+def _extra_protected_accounts(request: Request) -> frozenset[str]:
+    from telegram_assistant.telegram_client.accounts import collect_sibling_protected_accounts
+
+    merged: set[str] = set()
+    state_extra = getattr(request.app.state, "extra_protected_accounts", None)
+    if state_extra:
+        merged.update(str(item) for item in state_extra if item)
+    config = getattr(request.app.state, "config", None)
+    if (
+        config is not None
+        and getattr(config, "telegram", None) is not None
+        and hasattr(config, "accounts")
+    ):
+        db_path = getattr(request.app.state, "database_path", None)
+        try:
+            merged.update(collect_sibling_protected_accounts(config, db_path))
+        except Exception:
+            pass
+    return frozenset(merged)
+
+
+def _protected_users_for_request(request: Request) -> set[str]:
+    config = getattr(request.app.state, "config", None)
+    tg_config = getattr(config, "telegram", None) if config is not None else None
+    plugins = getattr(request.app.state, "plugin_registry", None)
+    extra_protected = _extra_protected_accounts(request)
+    if tg_config is None and plugins is None and not extra_protected:
+        return set()
+    return protected_user_set(
+        config=tg_config,
+        plugins=plugins,
+        extra_protected=extra_protected or None,
+    )
+
+
 def _build_member_pacer(request: Request) -> Pacer | None:
     config = getattr(request.app.state, "config", None)
     tg = getattr(config, "telegram", None) if config is not None else None
@@ -279,20 +316,12 @@ def _build_member_pacer(request: Request) -> Pacer | None:
         min_interval_seconds=min_interval,
         jitter_ratio=jitter_ratio,
         daily_limit=daily_limit,
+        max_inline_wait_seconds=10.0,
     )
 
 
 def _translate_flood_wait(exc: FloodWaitError) -> HTTPException:
-    seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-    return HTTPException(
-        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        detail={
-            "error": "flood_wait",
-            "retry_after_seconds": seconds,
-            "message": str(exc),
-        },
-        headers={"Retry-After": str(int(max(1, round(seconds))))},
-    )
+    return translate_flood_wait_http(exc)
 
 
 def translate_member_error(exc: Exception) -> HTTPException | None:
@@ -510,13 +539,8 @@ def build_router() -> APIRouter:
         # plugin-protected service account (e.g. the Planfix bot). The caller
         # must pass `force: true` to remove protected accounts.
         if not body.force:
-            config = getattr(request.app.state, "config", None)
-            if config is not None and getattr(config, "telegram", None) is not None:
-                protected = protected_user_set(
-                    config=config.telegram,
-                    plugins=request.app.state.plugin_registry,
-                    extra_protected=getattr(request.app.state, "extra_protected_accounts", None),
-                )
+            protected = _protected_users_for_request(request)
+            if protected:
                 blocked: list[str] = []
                 try:
                     for it in body.items:
@@ -636,20 +660,7 @@ def build_router() -> APIRouter:
         config = getattr(request.app.state, "config", None)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None) if config is not None else None
-        extra_protected = getattr(request.app.state, "extra_protected_accounts", None)
-        protected = (
-            protected_user_set(
-                config=config.telegram,
-                plugins=getattr(request.app.state, "plugin_registry", None),
-                extra_protected=extra_protected,
-            )
-            if config is not None and getattr(config, "telegram", None) is not None
-            else (
-                protected_user_set(config=None, extra_protected=extra_protected)
-                if extra_protected
-                else set()
-            )
-        )
+        protected = _protected_users_for_request(request)
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)
         )
@@ -708,20 +719,7 @@ def build_router() -> APIRouter:
         config = getattr(request.app.state, "config", None)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None) if config is not None else None
-        extra_protected = getattr(request.app.state, "extra_protected_accounts", None)
-        protected = (
-            protected_user_set(
-                config=config.telegram,
-                plugins=getattr(request.app.state, "plugin_registry", None),
-                extra_protected=extra_protected,
-            )
-            if config is not None and getattr(config, "telegram", None) is not None
-            else (
-                protected_user_set(config=None, extra_protected=extra_protected)
-                if extra_protected
-                else set()
-            )
-        )
+        protected = _protected_users_for_request(request)
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)
         )
@@ -914,20 +912,7 @@ def build_router() -> APIRouter:
         config = getattr(request.app.state, "config", None)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None) if config is not None else None
-        extra_protected = getattr(request.app.state, "extra_protected_accounts", None)
-        protected = (
-            protected_user_set(
-                config=config.telegram,
-                plugins=getattr(request.app.state, "plugin_registry", None),
-                extra_protected=extra_protected,
-            )
-            if config is not None and getattr(config, "telegram", None) is not None
-            else (
-                protected_user_set(config=None, extra_protected=extra_protected)
-                if extra_protected
-                else set()
-            )
-        )
+        protected = _protected_users_for_request(request)
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)
         )

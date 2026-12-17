@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import shutil
 import tempfile
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,7 @@ from telegram_assistant.http_api.access import (
     build_authorizer,
     resolve_entity_chat_id,
     translate_access_error,
+    translate_flood_wait_http,
 )
 from telegram_assistant.http_api.auth import BearerAuth
 from telegram_assistant.messages import (
@@ -99,7 +102,11 @@ async def _resolve_peer(
 
 
 async def run_stories_action(
-    request: Request, action: str, payload: dict[str, Any]
+    request: Request,
+    action: str,
+    payload: dict[str, Any],
+    *,
+    before_mutate: Callable[[int | None, Any], Awaitable[None] | None] | None = None,
 ) -> dict[str, Any]:
     try:
         if action == "send" and payload.get("file") is not None:
@@ -113,6 +120,10 @@ async def run_stories_action(
             telegram_chat_id=payload.get("telegram_chat_id"),
             entity=payload.get("entity"),
         )
+        if before_mutate is not None:
+            hook_res = before_mutate(peer_id, backend)
+            if inspect.isawaitable(hook_res):
+                await hook_res
         authorizer = build_authorizer(request, folder_backend=folder_backend)
 
         if action == "list":
@@ -209,10 +220,7 @@ async def run_stories_action(
     except AmbiguousEntityError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except FloodWaitError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={"error": "flood_wait", "message": str(exc)},
-        ) from exc
+        raise translate_flood_wait_http(exc) from exc
 
 
 def build_router() -> APIRouter:

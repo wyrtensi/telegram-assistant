@@ -832,6 +832,15 @@ def create_app(
         )
         mcp_asgi_app = mcp_fastmcp_server.streamable_http_app()
 
+    async def _drain_background_tasks(target_app: FastAPI) -> None:
+        tasks = getattr(target_app.state, "background_tasks", set())
+        pending = [t for t in list(tasks) if not t.done()]
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        tasks.clear()
+
     lifespan: Callable[[FastAPI], AsyncIterator[None]] | None = None
     if auto_constructed_manager and session_manager is not None:
         manager_ref = session_manager
@@ -870,6 +879,7 @@ def create_app(
                         await retry_task
                     except (asyncio.CancelledError, Exception):
                         pass
+                await _drain_background_tasks(_app)
                 try:
                     await manager_ref.disconnect()
                 except Exception:
@@ -981,13 +991,7 @@ def create_app(
             else:
                 yield
         finally:
-            tasks = getattr(app.state, "background_tasks", set())
-            pending = [t for t in list(tasks) if not t.done()]
-            if pending:
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-            tasks.clear()
+            await _drain_background_tasks(app)
 
     lifespan = _with_background_tasks
 

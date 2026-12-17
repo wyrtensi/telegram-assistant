@@ -46,10 +46,10 @@ from telegram_assistant.http_api.access import (
     resolver_optional,
     translate_access_error,
     translate_entity_error,
+    translate_flood_wait_http,
+    translate_safety_or_budget_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
-from telegram_assistant.http_api.groups import translate_safety_or_budget_error
-from telegram_assistant.http_api.messages import _translate_flood_wait
 from telegram_assistant.http_api.topics import _resolve_chat_id_generic
 from telegram_assistant.messages.pacing import Pacer
 from telegram_assistant.telegram_client.errors import (
@@ -161,6 +161,7 @@ def _build_ttl_pacer(request: Request) -> Pacer | None:
         max_flood_wait_seconds=max_wait,
         max_flood_wait_retries=retries,
         jitter_ratio=jitter_ratio,
+        max_inline_wait_seconds=10.0,
     )
 
 
@@ -429,7 +430,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(exc) from exc
+            raise translate_flood_wait_http(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -464,7 +465,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -500,7 +501,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -555,7 +556,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -614,7 +615,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -652,7 +653,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -720,7 +721,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -770,7 +771,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -813,7 +814,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -877,7 +878,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -929,7 +930,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -966,7 +967,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -1004,7 +1005,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -1042,7 +1043,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+            raise translate_flood_wait_http(_annotate_retry_after(exc)) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)

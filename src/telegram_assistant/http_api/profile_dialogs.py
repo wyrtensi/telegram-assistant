@@ -17,9 +17,13 @@ from telegram_assistant.account_operations import (
     update_profile,
 )
 from telegram_assistant.folders import TelethonFolderBackend
-from telegram_assistant.http_api.access import build_authorizer
+from telegram_assistant.http_api.access import (
+    build_authorizer,
+    translate_flood_wait_http,
+)
 from telegram_assistant.http_api.auth import BearerAuth
 from telegram_assistant.messages import decode_base64_attachment
+from telegram_assistant.worker.queue import FloodWaitError
 
 _PROFILE_PHOTO_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 _PROFILE_VIDEO_EXTENSIONS = frozenset({".mp4"})
@@ -143,18 +147,15 @@ async def account_action(request: Request, action: str, **kwargs: Any) -> dict:
         raise HTTPException(400, detail={"error": "invalid_request", "message": str(exc)}) from exc
     except Exception as exc:
         name = type(exc).__name__
+        if isinstance(exc, FloodWaitError) or name == "FloodWaitError":
+            raise translate_flood_wait_http(exc) from exc  # type: ignore[arg-type]
         if name in {
             "UsernameOccupiedError",
             "UsernamePurchaseAvailableError",
             "UsernameInvalidError",
-            "FloodWaitError",
         }:
             status = 400 if name == "UsernameInvalidError" else 409
-            detail = {"error": name}
-            if name == "FloodWaitError":
-                status = 429
-                detail["retry_after_seconds"] = exc.seconds
-            raise HTTPException(status, detail=detail) from exc
+            raise HTTPException(status, detail={"error": name}) from exc
         if isinstance(exc, OSError):
             raise HTTPException(503, detail={"error": "account_unavailable"}) from exc
         raise

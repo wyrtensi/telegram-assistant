@@ -865,9 +865,9 @@ def test_http_pin_flood_wait_reports_retry_after() -> None:
         json={"telegram_chat_id": -100123, "message_id": 7},
         headers=AUTH,
     )
-    assert resp.status_code == 502, resp.text
+    assert resp.status_code == 429, resp.text
     detail = resp.json()["detail"]
-    assert detail["error"] == "needs_review"
+    assert detail["error"] == "flood_wait"
     # 600s FLOOD_WAIT + the 5s safety margin.
     assert detail["retry_after_seconds"] == 605.0
     assert detail["retry_at"] > 0
@@ -882,7 +882,7 @@ def test_http_unpin_flood_wait_reports_retry_after() -> None:
         json={"telegram_chat_id": -100123, "unpin_all": True},
         headers=AUTH,
     )
-    assert resp.status_code == 502, resp.text
+    assert resp.status_code == 429, resp.text
     assert resp.json()["detail"]["retry_after_seconds"] == 605.0
     assert resp.headers["Retry-After"] == "605"
 

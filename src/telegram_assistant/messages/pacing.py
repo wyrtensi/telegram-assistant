@@ -162,8 +162,12 @@ class Pacer:
 
     async def run(self, key: str, op: Callable[[], Awaitable[T]]) -> T:
         """Pace, enforce budgets, run ``op``, and retry through FLOOD_WAIT pauses."""
-        self._check_budget(key)
+        # Non-consuming pre-check prevents advancing the pacing gate when the
+        # quota is already exhausted, while waiting for the slot BEFORE
+        # consuming ensures an inline-wait 429 rejection never burns quota.
+        self._check_budget_available(key)
         attempts = 0
+        budget_consumed = False
         while True:
             # Re-taken on *every* attempt, not just the first. The retry sleep
             # below backs this caller off, and `block_until` tells the others to
@@ -174,6 +178,9 @@ class Pacer:
             # prevent, on the one chat Telegram just flood-waited. Reserving
             # again makes the retry queue behind whoever booked in the meantime.
             await self._wait_for_slot(key, attempts=attempts)
+            if not budget_consumed:
+                self._check_budget(key)
+                budget_consumed = True
             try:
                 return await op()
             except FloodWaitError as exc:
@@ -212,14 +219,14 @@ class Pacer:
                 )
                 await self._sleep(pause)
 
-    def _check_budget(self, key: str) -> None:
+    def _call_budget_fn(self, key: str, method_name: str) -> None:
         if self._gate is None or (self._hourly_limit <= 0 and self._daily_limit <= 0):
             return
-        check_fn = getattr(self._gate, "check_and_consume_budget", None)
-        if check_fn is None:
+        fn = getattr(self._gate, method_name, None)
+        if fn is None:
             return
         try:
-            check_fn(
+            fn(
                 key,
                 hourly_limit=self._hourly_limit,
                 daily_limit=self._daily_limit,
@@ -229,6 +236,12 @@ class Pacer:
             raise
         except Exception as gate_exc:
             _log.warning("rate_gate_budget_check_failed", key=key, error=str(gate_exc))
+
+    def _check_budget_available(self, key: str) -> None:
+        self._call_budget_fn(key, "check_budget")
+
+    def _check_budget(self, key: str) -> None:
+        self._call_budget_fn(key, "check_and_consume_budget")
 
     def _effective_interval(self) -> float:
         if self._min_interval <= 0.0 or self._jitter_ratio <= 0.0:

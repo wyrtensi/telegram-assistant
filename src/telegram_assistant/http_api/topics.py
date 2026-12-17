@@ -21,9 +21,10 @@ from telegram_assistant.http_api.access import (
     build_authorizer,
     resolve_entity_chat_id,
     translate_access_error,
+    translate_flood_wait_http,
+    translate_safety_or_budget_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
-from telegram_assistant.http_api.groups import translate_safety_or_budget_error
 from telegram_assistant.persistence.store import OperationStore
 from telegram_assistant.telegram_client.errors import (
     AccountSafetyError,
@@ -361,19 +362,7 @@ def _store_or_503(request: Request) -> OperationStore:
 
 
 def _translate_flood_wait(exc: FloodWaitError) -> HTTPException:
-    raw_retry = getattr(exc, "retry_after_seconds", None)
-    seconds = float(
-        raw_retry if raw_retry is not None else (getattr(exc, "seconds", 0.0) or 0.0)
-    )
-    return HTTPException(
-        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        detail={
-            "error": "flood_wait",
-            "retry_after_seconds": seconds,
-            "message": str(exc),
-        },
-        headers={"Retry-After": str(int(max(1, round(seconds))))},
-    )
+    return translate_flood_wait_http(exc)
 
 
 def _translate_folder_error(exc: Exception) -> HTTPException:
@@ -459,16 +448,7 @@ async def _resolve_chat_id_generic(
     except FloodWaitError as exc:
         if not translate_flood_wait:
             raise
-        seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "error": "flood_wait",
-                "retry_after_seconds": seconds,
-                "message": str(exc),
-            },
-            headers={"Retry-After": str(int(max(1, round(seconds))))},
-        ) from exc
+        raise _translate_flood_wait(exc) from exc
     return chat.chat_id
 
 
@@ -486,16 +466,7 @@ async def _enforce_write(request: Request, chat_id: int) -> None:
         assert translated is not None
         raise translated from exc
     except FloodWaitError as exc:
-        seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "error": "flood_wait",
-                "retry_after_seconds": seconds,
-                "message": str(exc),
-            },
-            headers={"Retry-After": str(int(max(1, round(seconds))))},
-        ) from exc
+        raise _translate_flood_wait(exc) from exc
 
 
 async def _resolve_chat_id(
@@ -856,10 +827,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail={"error": "needs_review", "message": str(exc)},
-            ) from exc
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -931,10 +899,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail={"error": "needs_review", "message": str(exc)},
-            ) from exc
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -1011,16 +976,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": "flood_wait",
-                    "retry_after_seconds": seconds,
-                    "message": str(exc),
-                },
-                headers={"Retry-After": str(int(max(1, round(seconds))))},
-            ) from exc
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -1064,16 +1020,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": "flood_wait",
-                    "retry_after_seconds": seconds,
-                    "message": str(exc),
-                },
-                headers={"Retry-After": str(int(max(1, round(seconds))))},
-            ) from exc
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -1162,16 +1109,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": "flood_wait",
-                    "retry_after_seconds": seconds,
-                    "message": str(exc),
-                },
-                headers={"Retry-After": str(int(max(1, round(seconds))))},
-            ) from exc
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -1212,16 +1150,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": "flood_wait",
-                    "retry_after_seconds": seconds,
-                    "message": str(exc),
-                },
-                headers={"Retry-After": str(int(max(1, round(seconds))))},
-            ) from exc
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -1264,16 +1193,7 @@ def build_router() -> APIRouter:
             assert translated is not None
             raise translated from exc
         except FloodWaitError as exc:
-            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": "flood_wait",
-                    "retry_after_seconds": seconds,
-                    "message": str(exc),
-                },
-                headers={"Retry-After": str(int(max(1, round(seconds))))},
-            ) from exc
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)

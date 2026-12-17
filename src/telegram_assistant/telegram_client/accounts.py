@@ -92,9 +92,13 @@ class RoleStateUnavailable(RoleUnavailable):
     error_code = "role_state_unavailable"
 
 
-def has_account_registry(config: AppConfig) -> bool:
+def has_account_registry(config: AppConfig | None) -> bool:
     """Distinguish a managed empty registry from a legacy single account."""
-    return bool(config.accounts) or config.account_registry_enabled
+    if config is None:
+        return False
+    return bool(getattr(config, "accounts", None)) or bool(
+        getattr(config, "account_registry_enabled", False)
+    )
 
 
 def _accounts(config: AppConfig):

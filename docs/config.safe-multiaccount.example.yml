@@ -32,11 +32,11 @@ telegram: &base_telegram
   invite_only: true                              # Reject non-reserve human adds & disable contacts.ImportContacts
   pacing_jitter_ratio: 0.3                       # +/-30% jitter on pacing delays and scheduled waits
   group_create_step_delay_seconds: 1.0           # Pause between create -> topics -> admin -> invite steps
-  group_create_min_interval_seconds: 300.0       # Minimum 5 minutes between group creations per account
-  group_create_hourly_limit: 2                   # Hard hourly cap per account
-  group_create_daily_limit: 6                    # Hard daily cap per account
-  invite_min_interval_seconds: 15.0              # Minimum pause between invite/member mutations
-  invite_daily_limit: 20                         # Hard daily invite/member-add cap per account
+  group_create_min_interval_seconds: 60.0        # Minimum 1 minute between group creations per account
+  group_create_hourly_limit: 5                   # Hard hourly cap per account
+  group_create_daily_limit: 20                   # Hard daily cap per account
+  invite_min_interval_seconds: 5.0               # Minimum pause between invite/member mutations
+  invite_daily_limit: 50                         # Hard daily invite/member-add cap per account
   peer_flood_quarantine_seconds: 86400           # 24h automatic quarantine on PEER_FLOOD
   pin_min_interval_seconds: 3.0                  # Shared SQLite gate between pins on one chat
   ttl_min_interval_seconds: 5.0                  # Shared SQLite gate between SetHistoryTTL calls

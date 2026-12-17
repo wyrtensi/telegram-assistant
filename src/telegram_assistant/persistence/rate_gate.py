@@ -269,6 +269,80 @@ class RateGateStore:
         """Return ``True`` if ``account_id`` currently has an active quarantine."""
         return self.get_quarantine(account_id, now=now) is not None
 
+    def _enforce_budget_limits(
+        self,
+        conn: sqlite3.Connection,
+        scope: str,
+        hourly_limit: int,
+        daily_limit: int,
+        current: float,
+    ) -> None:
+        from telegram_assistant.telegram_client.errors import BudgetExceededError
+
+        day_cutoff = current - 86400.0
+        hour_cutoff = current - 3600.0
+        conn.execute(
+            "DELETE FROM operation_budgets WHERE scope = ? AND recorded_at <= ?",
+            (scope, day_cutoff),
+        )
+        if hourly_limit > 0:
+            hour_rows = conn.execute(
+                """
+                SELECT recorded_at FROM operation_budgets
+                WHERE scope = ? AND recorded_at > ?
+                ORDER BY recorded_at ASC
+                """,
+                (scope, hour_cutoff),
+            ).fetchall()
+            if len(hour_rows) >= hourly_limit:
+                oldest = float(hour_rows[0]["recorded_at"])
+                retry_after = max((oldest + 3600.0) - current, 1.0)
+                conn.execute("COMMIT")
+                raise BudgetExceededError(
+                    scope=scope,
+                    window="hourly",
+                    limit=hourly_limit,
+                    retry_after_seconds=retry_after,
+                )
+        if daily_limit > 0:
+            day_rows = conn.execute(
+                """
+                SELECT recorded_at FROM operation_budgets
+                WHERE scope = ? AND recorded_at > ?
+                ORDER BY recorded_at ASC
+                """,
+                (scope, day_cutoff),
+            ).fetchall()
+            if len(day_rows) >= daily_limit:
+                oldest = float(day_rows[0]["recorded_at"])
+                retry_after = max((oldest + 86400.0) - current, 1.0)
+                conn.execute("COMMIT")
+                raise BudgetExceededError(
+                    scope=scope,
+                    window="daily",
+                    limit=daily_limit,
+                    retry_after_seconds=retry_after,
+                )
+
+    def check_budget(
+        self,
+        scope: str,
+        hourly_limit: int = 0,
+        daily_limit: int = 0,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Verify hourly/daily quotas for ``scope`` without consuming a slot."""
+        h_limit = int(hourly_limit)
+        d_limit = int(daily_limit)
+        if h_limit <= 0 and d_limit <= 0:
+            return
+        current = float(now) if now is not None else time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._enforce_budget_limits(conn, scope, h_limit, d_limit, current)
+            conn.execute("COMMIT")
+
     def check_and_consume_budget(
         self,
         scope: str,
@@ -287,55 +361,10 @@ class RateGateStore:
         d_limit = int(daily_limit)
         if h_limit <= 0 and d_limit <= 0:
             return
-        from telegram_assistant.telegram_client.errors import BudgetExceededError
-
         current = float(now) if now is not None else time.time()
-        day_cutoff = current - 86400.0
-        hour_cutoff = current - 3600.0
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "DELETE FROM operation_budgets WHERE scope = ? AND recorded_at <= ?",
-                (scope, day_cutoff),
-            )
-            if h_limit > 0:
-                hour_rows = conn.execute(
-                    """
-                    SELECT recorded_at FROM operation_budgets
-                    WHERE scope = ? AND recorded_at > ?
-                    ORDER BY recorded_at ASC
-                    """,
-                    (scope, hour_cutoff),
-                ).fetchall()
-                if len(hour_rows) >= h_limit:
-                    oldest = float(hour_rows[0]["recorded_at"])
-                    retry_after = max((oldest + 3600.0) - current, 1.0)
-                    conn.execute("COMMIT")
-                    raise BudgetExceededError(
-                        scope=scope,
-                        window="hourly",
-                        limit=h_limit,
-                        retry_after_seconds=retry_after,
-                    )
-            if d_limit > 0:
-                day_rows = conn.execute(
-                    """
-                    SELECT recorded_at FROM operation_budgets
-                    WHERE scope = ? AND recorded_at > ?
-                    ORDER BY recorded_at ASC
-                    """,
-                    (scope, day_cutoff),
-                ).fetchall()
-                if len(day_rows) >= d_limit:
-                    oldest = float(day_rows[0]["recorded_at"])
-                    retry_after = max((oldest + 86400.0) - current, 1.0)
-                    conn.execute("COMMIT")
-                    raise BudgetExceededError(
-                        scope=scope,
-                        window="daily",
-                        limit=d_limit,
-                        retry_after_seconds=retry_after,
-                    )
+            self._enforce_budget_limits(conn, scope, h_limit, d_limit, current)
             conn.execute(
                 "INSERT INTO operation_budgets (scope, recorded_at) VALUES (?, ?)",
                 (scope, current),

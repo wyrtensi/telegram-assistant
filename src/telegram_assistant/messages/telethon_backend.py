@@ -629,7 +629,7 @@ class TelethonMessageBackend:
         temp_paths: list[Path] = []
         try:
             if files:
-                if invert_media or (spoiler and len(files) > 1):
+                if invert_media or (spoiler and (force_document or len(files) > 1)):
                     return await self._send_media_with_tl(
                         chat_id=chat_id,
                         text=text,
@@ -710,15 +710,20 @@ class TelethonMessageBackend:
         """Parse caption text and formatting entities respecting ``parse_mode``."""
         if not text:
             return "", None
-        if parse_mode is None:
+        effective_parse_mode = (
+            parse_mode
+            if parse_mode is not None
+            else getattr(self._client, "parse_mode", None)
+        )
+        if not effective_parse_mode:
             return text, None
         parse_fn = getattr(self._client, "_parse_message_text", None)
         if callable(parse_fn):
-            parsed, entities = await parse_fn(text, parse_mode)
+            parsed, entities = await parse_fn(text, effective_parse_mode)
             return str(parsed), list(entities) if entities else None
         from telethon import utils
 
-        parser = utils.sanitize_parse_mode(parse_mode)
+        parser = utils.sanitize_parse_mode(effective_parse_mode)
         if not parser:
             return text, None
         parsed, entities = parser.parse(text)
@@ -739,8 +744,20 @@ class TelethonMessageBackend:
         from telethon.tl import types
 
         if voice_note:
+            if not (isinstance(path, str) and Path(path).is_file()):
+                file_to_media = getattr(self._client, "_file_to_media", None)
+                if callable(file_to_media):
+                    _, media, _ = await file_to_media(path, voice_note=True)
+                    return media
             return await self._prepare_voice_note(path, temp_paths=temp_paths)
         if video_note:
+            if not (isinstance(path, str) and Path(path).is_file()):
+                file_to_media = getattr(self._client, "_file_to_media", None)
+                if callable(file_to_media):
+                    _, media, _ = await file_to_media(path, video_note=True)
+                    if spoiler and hasattr(media, "spoiler"):
+                        media.spoiler = True
+                    return media
             return await self._prepare_video_note(
                 path, spoiler=spoiler, force_upload=True
             )

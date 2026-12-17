@@ -1090,7 +1090,7 @@ async def send_message(
             )
             raise
         except FloodWaitError as exc:
-            if not side_effect_started or getattr(exc, "attempts", None) == 0:
+            if not side_effect_started:
                 store.delete_operation(operation_id)
                 raise
             # FLOOD_WAIT is transient — marking the op `failed` would lock the

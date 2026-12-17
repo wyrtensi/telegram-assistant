@@ -564,7 +564,7 @@ async def create_topic(
         )
         raise
     except FloodWaitError as exc:
-        if not side_effect_started or getattr(exc, "attempts", None) == 0:
+        if not side_effect_started:
             if hasattr(store, "delete_operation"):
                 store.delete_operation(operation_id)
             raise
