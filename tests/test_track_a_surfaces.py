@@ -561,7 +561,7 @@ def _build_http_client(
 
 def test_http_invites_routes_and_dry_run(minimal_config_yaml: str, tmp_path: Path) -> None:
     inv = FakeInviteBackend()
-    client, _ = _build_http_client(
+    client, app = _build_http_client(
         minimal_config_yaml,
         tmp_path,
         access_rules=[{"chat": 1001, "permissions": ["read", "write"]}],
@@ -617,13 +617,39 @@ def test_http_invites_routes_and_dry_run(minimal_config_yaml: str, tmp_path: Pat
     assert r_check.status_code == 200
     assert r_check.json()["invite_hash"] == "AbCdEf123"
 
-    r_join = client.post(
+    # /invites/join disabled by default (403); enabled when allow_remote_invite_join=True
+    r_join_disabled = client.post(
         "/telegram/invites/join",
         json={"link_or_hash": "https://t.me/+AbCdEf123"},
         headers=AUTH_HEADERS,
     )
-    assert r_join.status_code == 200
-    assert r_join.json()["status"] == "joined"
+    assert r_join_disabled.status_code == 403
+
+    class _AttrProxy:
+        def __init__(self, wrapped: Any, **overrides: Any) -> None:
+            self._wrapped = wrapped
+            self._overrides = overrides
+
+        def __getattr__(self, name: str) -> Any:
+            if name in self._overrides:
+                return self._overrides[name]
+            return getattr(self._wrapped, name)
+
+    orig_cfg = app.state.config
+    app.state.config = _AttrProxy(
+        orig_cfg,
+        telegram=_AttrProxy(orig_cfg.telegram, allow_remote_invite_join=True),
+    )
+    try:
+        r_join = client.post(
+            "/telegram/invites/join",
+            json={"link_or_hash": "https://t.me/+AbCdEf123"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_join.status_code == 200
+        assert r_join.json()["status"] == "joined"
+    finally:
+        app.state.config = orig_cfg
 
     r_reqs = client.get("/telegram/invites/join-requests?chat_id=1001", headers=AUTH_HEADERS)
     assert r_reqs.status_code == 200
@@ -832,7 +858,7 @@ def test_http_members_bulk_add_and_moderation_routes(
 
     r_restrict = client.post(
         "/telegram/members/restrict",
-        json={"chat_id": 1001, "user": "@noisy", "until_date": 1800000000, "send_messages": True},
+        json={"chat_id": 1001, "user": "@noisy", "until_date": 1800000000, "restrict_send_messages": True},
         headers=AUTH_HEADERS,
     )
     assert r_restrict.status_code == 200
@@ -903,10 +929,19 @@ def test_http_topics_chats_and_folders_unread_routes(
     assert r_tdel_query.status_code == 200
     assert r_tdel_query.json()["dry_run"] is True
 
+    assert (
+        client.request(
+            "DELETE",
+            "/telegram/topics/10",
+            json={"chat_id": 1001},
+            headers=AUTH_HEADERS,
+        ).status_code
+        == 400
+    )
     r_tdel_body = client.request(
         "DELETE",
         "/telegram/topics/10",
-        json={"chat_id": 1001},
+        json={"chat_id": 1001, "force": True},
         headers=AUTH_HEADERS,
     )
     assert r_tdel_body.status_code == 200
@@ -1086,7 +1121,7 @@ def test_cli_track_a_groups_invites_contacts_topics_chats_members(
         (["topics", "pin", "--chat-id", "1001", "--topic-id", "10", "--dry-run", "-c", str(cfg_path)], lambda p: p["dry_run"] is True),
         (["topics", "pin", "--chat-id", "1001", "--topic-id", "10", "-c", str(cfg_path)], lambda p: p["status"] == "pinned"),
         (["topics", "delete", "--chat-id", "1001", "--topic-id", "10", "--dry-run", "-c", str(cfg_path)], lambda p: p["dry_run"] is True),
-        (["topics", "delete", "--chat-id", "1001", "--topic-id", "10", "-c", str(cfg_path)], lambda p: p["deleted"] is True),
+        (["topics", "delete", "--chat-id", "1001", "--topic-id", "10", "--force", "-c", str(cfg_path)], lambda p: p["deleted"] is True),
     ]:
         res = runner.invoke(cli_main.app, args)
         assert res.exit_code == 0, f"{args}: {res.output}"
@@ -1382,13 +1417,27 @@ async def test_mcp_track_a_tools_and_safety_budget_translation(
         assert tool is not None, f"missing MCP tool: {name}"
         return await tool.run(args or {})
 
+    from mcp.server.auth.middleware.auth_context import auth_context_var
+    from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+    from mcp.server.auth.provider import AccessToken
+
     # Invites (8)
     assert (await _call("telegram_invites_create", {"chat_id": 1001, "title": "Team"}))["link"] == "https://t.me/+NewInvite123"
     assert (await _call("telegram_invites_list", {"chat_id": 1001}))["count"] == 1
     assert (await _call("telegram_invites_edit", {"chat_id": 1001, "link": "https://t.me/+NewInvite123", "title": "Edited"}))["title"] == "Edited"
     assert (await _call("telegram_invites_revoke", {"chat_id": 1001, "link": "https://t.me/+NewInvite123", "delete": True}))["deleted"] is True
     assert (await _call("telegram_invites_check", {"link_or_hash": "https://t.me/+Hash999"}))["invite_hash"] == "Hash999"
-    assert (await _call("telegram_invites_join", {"link_or_hash": "https://t.me/+Hash999"}))["status"] == "joined"
+
+    with pytest.raises(ToolError, match="insufficient_scope"):
+        await _call("telegram_invites_join", {"link_or_hash": "https://t.me/+Hash999"})
+    admin_tok = auth_context_var.set(
+        AuthenticatedUser(AccessToken(token="t", client_id="c", scopes=["telegram:admin"]))
+    )
+    try:
+        assert (await _call("telegram_invites_join", {"link_or_hash": "https://t.me/+Hash999"}))["status"] == "joined"
+    finally:
+        auth_context_var.reset(admin_tok)
+
     assert (await _call("telegram_invites_requests", {"chat_id": 1001}))["count"] == 1
     assert (await _call("telegram_invites_handle_request", {"chat_id": 1001, "user_ref": "@applicant", "approved": True}))["status"] == "approved"
 
@@ -1400,7 +1449,9 @@ async def test_mcp_track_a_tools_and_safety_budget_translation(
     # Topics (3)
     assert (await _call("telegram_topics_list", {"chat_id": 1001, "query": "Billing"}))["count"] == 1
     assert (await _call("telegram_topics_pin", {"chat_id": 1001, "topic_id": 10, "pinned": True}))["status"] == "pinned"
-    assert (await _call("telegram_topics_delete", {"chat_id": 1001, "topic_id": 10}))["deleted"] is True
+    with pytest.raises(ToolError, match="force=True"):
+        await _call("telegram_topics_delete", {"chat_id": 1001, "topic_id": 10})
+    assert (await _call("telegram_topics_delete", {"chat_id": 1001, "topic_id": 10, "force": True}))["deleted"] is True
 
     # Chats (4)
     assert (await _call("telegram_chats_edit_about", {"chat_id": 1001, "about": "Updated"}))["changed"] is True

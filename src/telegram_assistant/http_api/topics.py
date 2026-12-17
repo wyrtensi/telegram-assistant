@@ -257,6 +257,7 @@ class TopicDeleteBody(BaseModel):
     entity: str | int | None = None
     folder_name: str | None = None
     folder_id: int | None = None
+    force: bool = False
     dry_run: bool = False
 
 
@@ -357,6 +358,22 @@ def _store_or_503(request: Request) -> OperationStore:
             detail="Operation store is not configured",
         )
     return store
+
+
+def _translate_flood_wait(exc: FloodWaitError) -> HTTPException:
+    raw_retry = getattr(exc, "retry_after_seconds", None)
+    seconds = float(
+        raw_retry if raw_retry is not None else (getattr(exc, "seconds", 0.0) or 0.0)
+    )
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail={
+            "error": "flood_wait",
+            "retry_after_seconds": seconds,
+            "message": str(exc),
+        },
+        headers={"Retry-After": str(int(max(1, round(seconds))))},
+    )
 
 
 def _translate_folder_error(exc: Exception) -> HTTPException:
@@ -574,6 +591,8 @@ def build_router() -> APIRouter:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
             raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -646,6 +665,8 @@ def build_router() -> APIRouter:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
             raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -711,6 +732,8 @@ def build_router() -> APIRouter:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
             raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -776,6 +799,8 @@ def build_router() -> APIRouter:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
             raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -1065,6 +1090,7 @@ def build_router() -> APIRouter:
         entity: str | None = None,
         folder_name: str | None = None,
         folder_id: int | None = None,
+        force: bool = False,
         dry_run: bool = False,
         body: Annotated[TopicDeleteBody | None, Body()] = None,
     ) -> dict[str, Any]:
@@ -1090,6 +1116,7 @@ def build_router() -> APIRouter:
         eff_entity = entity if entity is not None else (body.entity if body is not None else None)
         eff_folder_name = folder_name if folder_name is not None else (body.folder_name if body is not None else None)
         eff_folder_id = folder_id if folder_id is not None else (body.folder_id if body is not None else None)
+        eff_force = force or (body.force if body is not None else False)
         eff_dry_run = dry_run or (body.dry_run if body is not None else False)
 
         try:
@@ -1121,6 +1148,7 @@ def build_router() -> APIRouter:
             result = await delete_topic(
                 resolved_chat_id,
                 topic_id,
+                force=eff_force,
                 backend=backend,
                 dry_run=eff_dry_run,
                 authorizer=authorizer,

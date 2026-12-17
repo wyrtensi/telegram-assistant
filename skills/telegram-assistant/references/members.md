@@ -69,6 +69,18 @@ apply to every command here.
     for every default-`True` capability that should remain allowed (passing
     `--allow-messages` and `--allow-media` also allows plain text and granular
     media types unless explicitly restricted).
+  - On remote HTTP (`POST /telegram/members/restrict`) and MCP
+    (`telegram_members_restrict`), all 22 permission fields use the
+    `restrict_*` prefix (`restrict_send_messages`, `restrict_send_media`,
+    `restrict_send_stickers`, `restrict_send_gifs`, `restrict_send_games`,
+    `restrict_send_inline`, `restrict_embed_links`, `restrict_send_polls`,
+    `restrict_change_info`, `restrict_invite_users`, `restrict_pin_messages`,
+    `restrict_manage_topics`, `restrict_send_photos`, `restrict_send_videos`,
+    `restrict_send_roundvideos`, `restrict_send_audios`,
+    `restrict_send_voices`, `restrict_send_docs`, `restrict_send_plain`,
+    `restrict_edit_rank`, `restrict_send_reactions`,
+    `restrict_manage_linked_peers`) with the same `True = restrict / False = allow`
+    polarity.
 
 ## Extraction and flag rules
 

@@ -155,17 +155,20 @@ apply to every command here.
 #### `topics` / `delete`
 
 - Extract: chat reference (`--chat-id` / `--chat-name` / `--entity`),
-  `--topic-id`.
-- Required flags: exactly one chat reference and `--topic-id`.
+  `--topic-id`, `--force` (live run only).
+- Required flags: exactly one chat reference and `--topic-id` (plus `--force`
+  on live run).
 - From config: `--folder-name` default when resolving `--chat-name`.
 - Temp file: no.
 - Automation: none — **DELETE-gated destructive operation** that permanently
   erases the topic and its entire message history. Run `topics list` first
-  if needed to verify the exact topic title and ID, then run `--dry-run`.
+  if needed to verify the exact topic title and ID, then run `--dry-run`
+  (without `--force`). Add `--force` only after explicit human confirmation.
 - Confirmation: required (bucket 3 — destructive). State clearly in the plan
   that all messages in the topic will be permanently deleted.
-- Typical errors: `access denied ...` (exit 3 — lacks `delete` capability),
-  invalid `--topic-id`, entity not-found (exit 2).
+- Typical errors: `delete_topic permanently erases all topic history; pass
+  force=True to proceed` (exit 2), `access denied ...` (exit 3 — lacks
+  `delete` capability), invalid `--topic-id`, entity not-found (exit 2).
 
 #### `topics` / `toggle-general`
 
@@ -321,4 +324,5 @@ Request: «Закрепи топик 42 в чате Клиент / проект 
 
 3. Present the plans, wait for explicit confirmation, and run without
    `--dry-run`. For `topics delete --topic-id 42 --dry-run`, explicitly
-   warn that message history inside the topic is permanently erased.
+   warn that message history inside the topic is permanently erased, and add
+   `--force` only on the confirmed live command.

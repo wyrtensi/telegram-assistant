@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 from urllib.parse import parse_qs, urlparse
@@ -26,6 +27,17 @@ from pydantic import BaseModel
 
 from telegram_assistant.access.service import AccessLevel, Authorizer
 from telegram_assistant.entities.service import EntityResolver
+from telegram_assistant.observability.alerts import AlertEvent, AlertType
+from telegram_assistant.observability.logging import get_logger
+from telegram_assistant.telegram_client.errors import (
+    AccountBannedError,
+    AccountFrozenError,
+    AccountSafetyError,
+    PeerFloodAccountError,
+    raise_if_quarantined,
+)
+
+logger = get_logger(__name__)
 
 _UNSET: Any = object()
 
@@ -705,11 +717,75 @@ async def check_invite_link(
     return await backend.check_invite_link(invite_hash=invite_hash)
 
 
+def _alert_type_for_safety_error(exc: AccountSafetyError) -> AlertType:
+    if isinstance(exc, PeerFloodAccountError):
+        return AlertType.ACCOUNT_PEER_FLOOD
+    if isinstance(exc, AccountFrozenError):
+        return AlertType.ACCOUNT_FROZEN
+    if isinstance(exc, AccountBannedError):
+        return AlertType.ACCOUNT_BANNED
+    return AlertType.ACCOUNT_FROZEN
+
+
+async def _record_safety_incident(
+    exc: AccountSafetyError,
+    *,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+    operation: str = "invites",
+) -> None:
+    """Record account quarantine in ``rate_gate`` and emit alert to ``alert_sink``."""
+    acct = exc.account_id or account_id or "default"
+    if rate_gate is not None:
+        record_fn = getattr(rate_gate, "record_quarantine", None)
+        if record_fn is not None:
+            until_ts = (
+                time.time() + float(exc.quarantine_seconds)
+                if exc.quarantine_seconds is not None
+                else None
+            )
+            try:
+                record_fn(acct, exc.code, until_ts)
+            except Exception:
+                logger.warning(
+                    "failed to record quarantine",
+                    account_id=acct,
+                    reason=exc.code,
+                )
+    if alert_sink is not None:
+        emit_fn = getattr(alert_sink, "emit", None)
+        if emit_fn is not None:
+            event = AlertEvent(
+                type=_alert_type_for_safety_error(exc),
+                message=f"Account safety incident ({exc.code}) on account={acct}: {exc}",
+                severity="error",
+                context={
+                    "account_id": acct,
+                    "code": exc.code,
+                    "quarantine_seconds": exc.quarantine_seconds,
+                    "operation": operation,
+                },
+            )
+            try:
+                await emit_fn(event)
+            except Exception:
+                logger.warning(
+                    "failed to emit safety alert",
+                    account_id=acct,
+                    code=exc.code,
+                )
+
+
 async def join_by_invite_link(
     link_or_hash: str,
     *,
     backend: InviteBackend,
     dry_run: bool = False,
+    pacer: Any | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> JoinByInviteResult | dict[str, Any]:
     """Safely join a chat via invite link or hash.
 
@@ -727,7 +803,25 @@ async def join_by_invite_link(
             },
             planned_actions=["join target chat via parsed invite hash"],
         )
-    return await backend.join_by_invite_link(invite_hash=invite_hash)
+    if rate_gate is not None:
+        raise_if_quarantined(rate_gate, account_id)
+
+    async def _do() -> JoinByInviteResult:
+        return await backend.join_by_invite_link(invite_hash=invite_hash)
+
+    try:
+        if pacer is not None:
+            return await pacer.run(f"invites_join:{account_id or 'default'}", _do)
+        return await _do()
+    except AccountSafetyError as exc:
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            operation="join_by_invite_link",
+        )
+        raise
 
 
 async def list_join_requests(

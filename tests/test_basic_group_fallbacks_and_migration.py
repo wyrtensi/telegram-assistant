@@ -248,11 +248,22 @@ async def test_migrate_chat_to_supergroup_service_access_dry_run_and_apply() -> 
     assert isinstance(dry, dict)
     assert_dry_run_envelope(dry, command="chats.migrate_to_supergroup")
     assert dry["resolved"]["chat_id"] == -4200
+    assert dry["resolved"]["force"] is False
     assert any("irreversible" in w.lower() for w in dry["warnings"])
+    assert any("force=true" in w.lower() for w in dry["warnings"])
+    assert backend.calls == []
+
+    with pytest.raises(ValueError, match="force=True"):
+        await migrate_chat_to_supergroup(
+            -4200,
+            backend=backend,  # type: ignore[arg-type]
+            authorizer=_auth(["write"]),
+        )
     assert backend.calls == []
 
     res = await migrate_chat_to_supergroup(
         -4200,
+        force=True,
         backend=backend,  # type: ignore[arg-type]
         authorizer=_auth(["write"]),
     )
@@ -325,7 +336,7 @@ def test_http_and_cli_and_mcp_migrate_to_supergroup(
     http_client = TestClient(app)
     hdr = {"Authorization": f"Bearer {cfg.http.bearer_token}"}
 
-    # HTTP dry-run + live
+    # HTTP dry-run + missing force -> 400 + live with force=True
     r_dry = http_client.post(
         "/telegram/chats/migrate-to-supergroup",
         json={"chat_id": -4200, "dry_run": True},
@@ -334,22 +345,38 @@ def test_http_and_cli_and_mcp_migrate_to_supergroup(
     assert r_dry.status_code == 200, r_dry.text
     assert r_dry.json()["dry_run"] is True
 
-    r_live = http_client.post(
+    r_no_force = http_client.post(
         "/telegram/chats/migrate-to-supergroup",
         json={"chat_id": -4200},
+        headers=hdr,
+    )
+    assert r_no_force.status_code == 400, r_no_force.text
+
+    r_live = http_client.post(
+        "/telegram/chats/migrate-to-supergroup",
+        json={"chat_id": -4200, "force": True},
         headers=hdr,
     )
     assert r_live.status_code == 200, r_live.text
     assert r_live.json()["new_chat_id"] == -100333222111
     assert r_live.json()["migrated"] is True
 
-    # MCP tool
+    # MCP tool: fails without force=True, succeeds with force=True
     mcp = FastMCP("test")
     register_telegram_tools(mcp, lambda: app.state)
 
-    async def _run_mcp() -> dict[str, Any]:
+    async def _run_mcp_no_force() -> dict[str, Any]:
         _content, structured = await mcp.call_tool(
             "telegram_chats_migrate_to_supergroup", {"chat_id": -4200}
+        )
+        return dict(structured)
+
+    with pytest.raises(Exception, match="force=True"):
+        asyncio.run(_run_mcp_no_force())
+
+    async def _run_mcp() -> dict[str, Any]:
+        _content, structured = await mcp.call_tool(
+            "telegram_chats_migrate_to_supergroup", {"chat_id": -4200, "force": True}
         )
         return dict(structured)
 
@@ -378,9 +405,15 @@ def test_http_and_cli_and_mcp_migrate_to_supergroup(
     assert res_dry.exit_code == 0, res_dry.output
     assert json.loads(res_dry.output)["dry_run"] is True
 
-    res_live = runner.invoke(
+    res_no_force = runner.invoke(
         cli_main.app,
         ["chats", "migrate-to-supergroup", "--chat-id", "-4200"],
+    )
+    assert res_no_force.exit_code == 2
+
+    res_live = runner.invoke(
+        cli_main.app,
+        ["chats", "migrate-to-supergroup", "--chat-id", "-4200", "--force"],
     )
     assert res_live.exit_code == 0, res_live.output
     assert json.loads(res_live.output)["new_chat_id"] == -100333222111

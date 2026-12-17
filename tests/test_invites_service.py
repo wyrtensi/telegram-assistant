@@ -640,11 +640,14 @@ def _build_invites_app(
     backend: _FakeInviteBackend | None,
     *,
     access: AccessConfig | None = None,
+    allow_remote_invite_join: bool = False,
 ) -> FastAPI:
     app = FastAPI()
     app.state.config = SimpleNamespace(
         http=SimpleNamespace(bearer_token="secret-token"),
-        telegram=SimpleNamespace(access=access),
+        telegram=SimpleNamespace(
+            access=access, allow_remote_invite_join=allow_remote_invite_join
+        ),
     )
     if backend is not None:
         app.state.invite_backend_factory = lambda _req: backend
@@ -701,7 +704,17 @@ def test_invites_http_router_auth_endpoints_and_errors() -> None:
     assert r.status_code == 200
     assert r.json()["title"] == "Test Group"
 
-    r = client.post(
+    # Join is 403 by default unless telegram.allow_remote_invite_join is true
+    r_disabled = client.post(
+        "/telegram/invites/join",
+        headers=headers,
+        json={"link_or_hash": "https://t.me/+AbCdEf123456", "dry_run": True},
+    )
+    assert r_disabled.status_code == 403
+
+    join_enabled_app = _build_invites_app(backend, allow_remote_invite_join=True)
+    join_enabled_client = TestClient(join_enabled_app)
+    r = join_enabled_client.post(
         "/telegram/invites/join",
         headers=headers,
         json={"link_or_hash": "https://t.me/+AbCdEf123456", "dry_run": True},

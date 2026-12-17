@@ -134,15 +134,20 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
 #### `chats` / `leave`
 
 - Extract: chat reference (`--chat-id` / `--chat-name` / `--entity`),
-  optional `--folder-name` / `--folder-id`.
-- Required flags: exactly one chat reference.
+  optional `--folder-name` / `--folder-id`, optional `--force` (required on
+  live run only when the current account is the chat creator).
+- Required flags: exactly one chat reference (`--force` on live run if creator).
 - From config: `--folder-name` default.
 - Temp file: no.
-- Automation: none — WRITE-gated. If the current account is the creator, run
-  `chats future-creator` first so the human sees who Telegram will promote to
-  owner on leave (or run `chats transfer-ownership` beforehand).
-- Confirmation: required after dry-run (`write`, bucket 2).
-- Typical errors: `access denied ...` (exit 3), entity not-found (exit 2).
+- Automation: none — WRITE-gated. Omit `--force` during `--dry-run`; if the
+  current account is the creator, dry-run names the future creator (if resolved)
+  and warns that leaving automatically transfers ownership. Run
+  `chats future-creator` or `chats transfer-ownership` beforehand if needed,
+  and pass `--force` only after explicit human approval.
+- Confirmation: required after dry-run (`write`, bucket 2; state future creator
+  and automatic ownership transfer when creator).
+- Typical errors: `You are the creator of chat ...` without `--force`,
+  `access denied ...` (exit 3), entity not-found (exit 2).
 
 #### `chats` / `settings`
 
@@ -262,7 +267,7 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
   `--password-env` or local interactive terminal prompt on real run).
 - From config: `--folder-name` default.
 - Temp file: no.
-- Automation: none — **irreversible ownership transfer** (SRP 2FA check).
+- Automation: none — **irreversible ownership transfer (DELETE-gated)** (SRP 2FA check).
   - Run read-only `chats inspect`, `chats future-creator`, and
     `members list --user <target>` first.
   - `--dry-run` succeeds **without** `--force` and even when `--password-env`
@@ -276,7 +281,7 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
     separate human terminal, give the human the exact confirmed `--force`
     command to run locally in their own terminal (using `--password-env` or
     omitting `--password-env` so the CLI prompts with hidden input).
-- Confirmation: required (`destructive`, bucket 3 — irreversible).
+- Confirmation: required (`destructive`, bucket 3 — irreversible, DELETE-gated).
 - Typical errors: `cannot transfer ownership to a bot account`,
   `environment variable '...' is not set or empty` (exit 2),
   `transfer_chat_ownership is irreversible and requires force=True`,
@@ -301,18 +306,22 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
 #### `chats` / `migrate-to-supergroup`
 
 - Extract: chat reference (`--chat-id` / `--chat-name` / `--entity`),
-  optional `--folder-name` / `--folder-id`.
-- Required flags: exactly one chat reference targeting a `basic_group`.
+  optional `--folder-name` / `--folder-id`, `--force` (live run only).
+- Required flags: exactly one chat reference targeting a `basic_group` (plus
+  `--force` on live run).
 - From config: `--folder-name` default.
 - Temp file: no.
 - Automation: none — **irreversibly upgrades a legacy `basic_group` to a
   supergroup** via `MigrateChatRequest` and returns `new_chat_id` formatted as
-  `-100<channel_id>`. Run `chats inspect` + `--dry-run` first so the human sees
-  that the migration cannot be undone and the chat ID will change.
+  `-100<channel_id>`. Run `chats inspect` + `--dry-run` (without `--force`)
+  first so the human sees that the migration cannot be undone, the chat ID will
+  change, and `force=True` is required.
 - Confirmation: required (`destructive`, bucket 3 — irreversible). Explicitly
   state chat title, current ID, and that the supergroup receives a new
   `-100<channel_id>`.
-- Typical errors: `chat <id> is already a supergroup or channel` (exit 2),
+- Typical errors: `migrate_chat_to_supergroup is irreversible and changes
+  chat_id; pass force=True to proceed` (exit 2),
+  `chat <id> is already a supergroup or channel` (exit 2),
   `chat <id> is not a basic group and cannot be migrated` (exit 2),
   caller is not creator, `access denied ...` (exit 3).
 

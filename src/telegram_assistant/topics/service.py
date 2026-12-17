@@ -24,7 +24,7 @@ from __future__ import annotations
 import inspect
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -416,7 +416,10 @@ async def _execute_create(
     backend: TopicBackend,
     request: TopicCreateRequest,
     plugins: PluginRegistry,
+    on_side_effect_start: Callable[[], None] | None = None,
 ) -> TopicCreateResult:
+    if on_side_effect_start is not None:
+        on_side_effect_start()
     topic_id = await backend.create_topic(
         chat_id=request.telegram_chat_id, name=request.topic_name
     )
@@ -532,9 +535,18 @@ async def create_topic(
         )
 
     operation_id = begin.operation.id
+    side_effect_started = False
+
+    def _mark_side_effect_started() -> None:
+        nonlocal side_effect_started
+        side_effect_started = True
+
     try:
         result = await _execute_create(
-            backend=backend, request=request, plugins=plugins
+            backend=backend,
+            request=request,
+            plugins=plugins,
+            on_side_effect_start=_mark_side_effect_started,
         )
     except AccountSafetyError as exc:
         store.mark_needs_review(
@@ -552,6 +564,10 @@ async def create_topic(
         )
         raise
     except FloodWaitError as exc:
+        if not side_effect_started or getattr(exc, "attempts", None) == 0:
+            if hasattr(store, "delete_operation"):
+                store.delete_operation(operation_id)
+            raise
         # FLOOD_WAIT is transient — don't burn the idempotency key on `failed`
         # (terminal) because the next caller would be stuck. Marking
         # needs_review lets an operator `operations retry` after the window.
@@ -1638,6 +1654,7 @@ async def delete_topic(
     chat_ref: int | str,
     topic_id: int,
     *,
+    force: bool = False,
     backend: TopicBackend,
     dry_run: bool = False,
     authorizer: Authorizer | None = None,
@@ -1657,19 +1674,28 @@ async def delete_topic(
         await authorizer.require(chat_id, AccessLevel.DELETE)
 
     if dry_run:
+        warnings = [
+            "deleting a topic permanently erases all topic history",
+        ]
+        if not force:
+            warnings.append("force=True is required to execute topic deletion")
         return _topic_dry_run_envelope(
             command="topics.delete",
             would=f"Delete topic {topic_id} and its message history in chat {chat_id}",
             resolved={
                 "telegram_chat_id": chat_id,
                 "telegram_topic_id": topic_id,
+                "force": bool(force),
             },
             planned_actions=[
                 f"delete forum topic {topic_id} history in chat {chat_id}"
             ],
-            warnings=[
-                "deleting a topic permanently removes all messages in the topic thread"
-            ],
+            warnings=warnings,
+        )
+
+    if not force:
+        raise ValueError(
+            "delete_topic permanently erases all topic history; pass force=True to proceed"
         )
 
     try:

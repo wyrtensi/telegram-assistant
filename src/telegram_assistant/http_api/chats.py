@@ -204,7 +204,7 @@ class ChatAboutBody(_ChatTargetBody):
 
 
 class ChatLeaveBody(_ChatTargetBody):
-    pass
+    force: bool = False
 
 
 class ChatSettingsBody(_ChatTargetBody):
@@ -244,7 +244,7 @@ class ChatDeleteBody(_ChatTargetBody):
 
 
 class ChatMigrateBody(_ChatTargetBody):
-    pass
+    force: bool = False
 
 
 class ChatDefaultRightsBody(_ChatTargetBody):
@@ -488,6 +488,7 @@ def build_router() -> APIRouter:
         try:
             result = await leave_chat(
                 resolved_chat_id,
+                force=body.force,
                 backend=backend,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
@@ -1029,6 +1030,7 @@ def build_router() -> APIRouter:
         try:
             result = await migrate_chat_to_supergroup(
                 resolved_chat_id,
+                force=body.force,
                 backend=backend,
                 dry_run=body.dry_run,
                 authorizer=authorizer,

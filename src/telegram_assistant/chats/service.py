@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import inspect
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -26,6 +27,8 @@ from pydantic import BaseModel
 
 from telegram_assistant.access.service import AccessLevel, Authorizer
 from telegram_assistant.entities.service import EntityResolver
+from telegram_assistant.telegram_client.errors import AccountSafetyError
+from telegram_assistant.worker.queue import FloodWaitError
 
 #: Peer kinds ``ChatInfo.kind`` may report.
 CHAT_KINDS: frozenset[str] = frozenset(
@@ -548,9 +551,107 @@ async def edit_chat_about(
     )
 
 
+def _extract_is_creator(info: Any) -> bool | None:
+    if info is None:
+        return None
+    if isinstance(info, Mapping):
+        if "is_creator" in info:
+            return bool(info["is_creator"])
+        if "creator" in info:
+            return bool(info["creator"])
+        if "status" in info:
+            return info["status"] == "creator"
+        return None
+    if hasattr(info, "is_creator"):
+        return bool(info.is_creator)
+    if hasattr(info, "creator"):
+        return bool(info.creator)
+    if hasattr(info, "status"):
+        return info.status == "creator"
+    return None
+
+
+def _format_future_creator(candidate: Any) -> str | None:
+    if not candidate:
+        return None
+    if isinstance(candidate, Mapping):
+        if candidate.get("has_candidate") is False:
+            return None
+        uid = candidate.get("user_id")
+        username = candidate.get("username")
+        first = candidate.get("first_name")
+        last = candidate.get("last_name")
+    else:
+        if getattr(candidate, "has_candidate", True) is False:
+            return None
+        uid = getattr(candidate, "user_id", None)
+        username = getattr(candidate, "username", None)
+        first = getattr(candidate, "first_name", None)
+        last = getattr(candidate, "last_name", None)
+    parts: list[str] = []
+    if username:
+        parts.append(f"@{str(username).lstrip('@')}")
+    full_name = " ".join(p for p in (first, last) if p)
+    if full_name:
+        parts.append(full_name)
+    if uid is not None:
+        parts.append(f"user_id={uid}")
+    return " ".join(parts) if parts else None
+
+
+async def _inspect_creator_for_leave(
+    backend: ChatManageBackend, *, chat_id: int
+) -> tuple[bool | None, Any | None]:
+    is_creator: bool | None = None
+    future_creator: Any | None = None
+
+    inspect_fn = getattr(backend, "inspect_chat", None)
+    if callable(inspect_fn):
+        try:
+            params = inspect.signature(inspect_fn).parameters
+            accepts_varkw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            kwargs: dict[str, Any] = {"chat_id": chat_id}
+            if accepts_varkw or "raw" in params:
+                kwargs["raw"] = False
+            info = await inspect_fn(**kwargs)
+            is_creator = _extract_is_creator(info)
+        except NotImplementedError:
+            is_creator = None
+
+    fc_fn = getattr(backend, "get_future_creator_after_leave", None)
+    if callable(fc_fn) and is_creator is not False:
+        try:
+            candidate = await fc_fn(chat_id=chat_id)
+        except (FloodWaitError, AccountSafetyError):
+            raise
+        except NotImplementedError:
+            candidate = None
+        except Exception:
+            if is_creator is None:
+                raise
+            candidate = None
+        if candidate:
+            has_cand = (
+                candidate.get("has_candidate", True)
+                if isinstance(candidate, Mapping)
+                else getattr(candidate, "has_candidate", True)
+            )
+            if has_cand:
+                future_creator = candidate
+                if is_creator is None:
+                    is_creator = True
+        elif is_creator is None:
+            is_creator = False
+
+    return is_creator, future_creator
+
+
 async def leave_chat(
     chat_ref: int | str,
     *,
+    force: bool = False,
     backend: ChatManageBackend,
     dry_run: bool = False,
     authorizer: Authorizer | None = None,
@@ -561,13 +662,42 @@ async def leave_chat(
     if authorizer is not None:
         await authorizer.require(chat_id, AccessLevel.WRITE)
 
+    is_creator: bool | None = None
+    future_creator: Any | None = None
+    if dry_run or not force:
+        is_creator, future_creator = await _inspect_creator_for_leave(
+            backend, chat_id=chat_id
+        )
+
     if dry_run:
+        warnings = ["leaving a private chat requires a new invite link to rejoin"]
+        resolved: dict[str, Any] = {"chat_id": chat_id, "force": bool(force)}
+        if is_creator is not None:
+            resolved["is_creator"] = bool(is_creator)
+        if future_creator is not None:
+            resolved["future_creator"] = future_creator
+        if is_creator:
+            creator_label = _format_future_creator(future_creator)
+            if creator_label:
+                warnings.append(f"Future creator after leave: {creator_label}.")
+            warnings.append(
+                "You are the creator of this chat; leaving will automatically transfer ownership. "
+                "Consider running 'chats transfer-ownership' first, or pass force=True to leave."
+            )
         return _chat_dry_run_envelope(
             command="chats.leave",
             would=f"Leave chat {chat_id}",
-            resolved={"chat_id": chat_id},
+            resolved=resolved,
             planned_actions=[f"leave chat {chat_id}"],
-            warnings=["leaving a private chat requires a new invite link to rejoin"],
+            warnings=warnings,
+        )
+
+    if is_creator and not force:
+        creator_label = _format_future_creator(future_creator)
+        suffix = f" (future creator would be {creator_label})" if creator_label else ""
+        raise ValueError(
+            f"You are the creator of chat {chat_id}; leaving will automatically transfer ownership{suffix}. "
+            "Consider running 'chats transfer-ownership' first, or pass force=True to leave."
         )
 
     await backend.leave_chat(chat_id=chat_id)
@@ -1001,7 +1131,7 @@ async def transfer_chat_ownership(
     authorizer: Authorizer | None = None,
     resolver: EntityResolver | None = None,
 ) -> TransferOwnershipResult | dict[str, Any]:
-    """Transfer supergroup/group ownership via EditChatCreatorRequest (WRITE-gated).
+    """Transfer supergroup/group ownership via EditChatCreatorRequest (DELETE-gated).
 
     Never logs or returns ``password``. Real execution requires both ``force=True``
     and a non-empty Telegram 2FA cloud password.
@@ -1009,7 +1139,7 @@ async def transfer_chat_ownership(
     validated_user = _validate_user_ref(user_ref)
     chat_id = await _resolve_chat_ref(chat_ref, resolver)
     if authorizer is not None:
-        await authorizer.require(chat_id, AccessLevel.WRITE)
+        await authorizer.require(chat_id, AccessLevel.DELETE)
 
     has_password = bool(password and password.strip())
 
@@ -1234,6 +1364,7 @@ async def delete_chat(
 async def migrate_chat_to_supergroup(
     chat_ref: int | str,
     *,
+    force: bool = False,
     backend: ChatManageBackend,
     dry_run: bool = False,
     authorizer: Authorizer | None = None,
@@ -1245,16 +1376,23 @@ async def migrate_chat_to_supergroup(
         await authorizer.require(chat_id, AccessLevel.WRITE)
 
     if dry_run:
+        warnings = [
+            "migrating a basic group to a supergroup is irreversible, changes chat_id "
+            "to a new -100<channel_id> supergroup ID, and requires force=True"
+        ]
         return _chat_dry_run_envelope(
             command="chats.migrate_to_supergroup",
             would=f"Migrate basic group {chat_id} to a supergroup",
-            resolved={"chat_id": chat_id},
+            resolved={"chat_id": chat_id, "force": bool(force)},
             planned_actions=[
                 f"migrate basic group {chat_id} to a supergroup via MigrateChatRequest"
             ],
-            warnings=[
-                "migrating a basic group to a supergroup is irreversible and assigns a new -100<channel_id> supergroup ID"
-            ],
+            warnings=warnings,
+        )
+
+    if not force:
+        raise ValueError(
+            "migrate_chat_to_supergroup is irreversible and changes chat_id; pass force=True to proceed"
         )
 
     method = getattr(backend, "migrate_to_supergroup", None)

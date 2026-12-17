@@ -3368,6 +3368,7 @@ def topics_delete(
     entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
     folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
     folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    force: bool = typer.Option(False, "--force", help="Confirm permanently deleting the topic and its entire message history."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
     config_path: Path | None = typer.Option(  # noqa: B008
         None, "--config", "-c", help="Path to config.yml.", exists=False
@@ -3408,6 +3409,7 @@ def topics_delete(
             result = await delete_topic(
                 resolved_chat_id,
                 topic_id,
+                force=force,
                 backend=topic_backend,
                 dry_run=dry_run,
                 authorizer=authorizer,
@@ -5565,6 +5567,7 @@ def chats_leave(
     entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
     folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
     folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    force: bool = typer.Option(False, "--force", help="Confirm leaving even if this account is the chat creator."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without leaving the chat."),
     config_path: Path | None = typer.Option(  # noqa: B008
         None, "--config", "-c", help="Path to config.yml.", exists=False
@@ -5609,6 +5612,7 @@ def chats_leave(
             )
             result = await leave_chat(
                 resolved_chat_id,
+                force=force,
                 backend=manage_backend,
                 dry_run=dry_run,
                 authorizer=authorizer,
@@ -6410,6 +6414,7 @@ def chats_migrate_to_supergroup(
     entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
     folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
     folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    force: bool = typer.Option(False, "--force", help="Confirm irreversible migration that assigns a new -100<channel_id> chat ID."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
     config_path: Path | None = typer.Option(  # noqa: B008
         None, "--config", "-c", help="Path to config.yml.", exists=False
@@ -6454,6 +6459,7 @@ def chats_migrate_to_supergroup(
             )
             result = await migrate_chat_to_supergroup(
                 resolved_chat_id,
+                force=force,
                 backend=manage_backend,
                 dry_run=dry_run,
                 authorizer=authorizer,
@@ -11026,7 +11032,7 @@ def invites_join(
     """Join a chat via an invite link or hash."""
     from telegram_assistant.invites import join_by_invite_link
 
-    _config, manager, open_backends = _build_invite_backends(config_path)
+    config, manager, open_backends = _build_invite_backends(config_path)
 
     async def _run() -> dict[str, object]:
         try:
@@ -11035,6 +11041,9 @@ def invites_join(
                 link,
                 backend=invite_backend,
                 dry_run=dry_run,
+                pacer=_cli_member_pacer(config),
+                rate_gate=_cli_rate_gate_optional(config),
+                account_id=getattr(config, "account_id", None),
             )
             return result if isinstance(result, dict) else result.to_dict()
         finally:

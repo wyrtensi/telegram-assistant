@@ -120,7 +120,7 @@ async def test_transfer_ownership_dry_run_never_leaks_password() -> None:
         force=False,
         backend=backend,  # type: ignore[arg-type]
         dry_run=True,
-        authorizer=_auth(["write"]),
+        authorizer=_auth(["delete"]),
     )
     assert isinstance(res, dict)
     assert_dry_run_envelope(res, command="chats.transfer_ownership")
@@ -133,18 +133,20 @@ async def test_transfer_ownership_dry_run_never_leaks_password() -> None:
 
 
 @pytest.mark.asyncio
-async def test_transfer_ownership_requires_force_and_password_and_write_access() -> None:
+async def test_transfer_ownership_requires_force_and_password_and_delete_access() -> None:
     backend = _FakeLifecycleBackend()
 
-    with pytest.raises(AccessDenied):
-        await transfer_chat_ownership(
-            -100500,
-            "@reserve_admin",
-            password="pw",
-            force=True,
-            backend=backend,  # type: ignore[arg-type]
-            authorizer=_auth(["read"]),
-        )
+    # READ and WRITE-only access are insufficient — transfer_chat_ownership is DELETE-gated
+    for perms in (["read"], ["read", "write"]):
+        with pytest.raises(AccessDenied):
+            await transfer_chat_ownership(
+                -100500,
+                "@reserve_admin",
+                password="pw",
+                force=True,
+                backend=backend,  # type: ignore[arg-type]
+                authorizer=_auth(perms),
+            )
 
     with pytest.raises(ValueError, match="force"):
         await transfer_chat_ownership(
@@ -153,7 +155,7 @@ async def test_transfer_ownership_requires_force_and_password_and_write_access()
             password="pw",
             force=False,
             backend=backend,  # type: ignore[arg-type]
-            authorizer=_auth(["write"]),
+            authorizer=_auth(["delete"]),
         )
 
     with pytest.raises(ValueError, match="2FA password"):
@@ -163,7 +165,7 @@ async def test_transfer_ownership_requires_force_and_password_and_write_access()
             password="",
             force=True,
             backend=backend,  # type: ignore[arg-type]
-            authorizer=_auth(["write"]),
+            authorizer=_auth(["delete"]),
         )
 
     res = await transfer_chat_ownership(
@@ -172,7 +174,7 @@ async def test_transfer_ownership_requires_force_and_password_and_write_access()
         password="my-2fa-password",
         force=True,
         backend=backend,  # type: ignore[arg-type]
-        authorizer=_auth(["write"]),
+        authorizer=_auth(["delete"]),
     )
     assert isinstance(res, TransferOwnershipResult)
     assert res.chat_id == -100500

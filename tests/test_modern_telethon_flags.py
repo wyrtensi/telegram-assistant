@@ -395,10 +395,10 @@ def test_http_mcp_cli_surfaces_forward_modern_flags(
         json={
             "chat_id": -100500,
             "user": "@member_one",
-            "send_photos": True,
-            "send_reactions": True,
-            "edit_rank": True,
-            "manage_linked_peers": True,
+            "restrict_send_photos": True,
+            "restrict_send_reactions": True,
+            "restrict_edit_rank": True,
+            "restrict_manage_linked_peers": True,
         },
         headers=hdr,
     )
@@ -453,7 +453,12 @@ def test_http_mcp_cli_surfaces_forward_modern_flags(
         )
         await mcp.call_tool(
             "telegram_members_restrict",
-            {"chat_id": -100500, "user": "@member_one", "send_voices": True, "send_reactions": True},
+            {
+                "chat_id": -100500,
+                "user": "@member_one",
+                "restrict_send_voices": True,
+                "restrict_send_reactions": True,
+            },
         )
         await mcp.call_tool(
             "telegram_bots_add",

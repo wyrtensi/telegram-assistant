@@ -98,8 +98,9 @@ Every command in "Resources & actions" carries a **Safety** tag:
 3. **`destructive` (Bulk or irreversible)** — same flow as `write`, plus the
    plan must show the affected count, list every user for `members bulk-remove`,
    and state irreversibility explicitly for `--force` operations (`chats delete`,
-   `chats transfer-ownership`, `topics delete`, `accounts remove`, protected
-   account overrides).
+   `chats transfer-ownership`, `chats migrate-to-supergroup`, creator
+   `chats leave`, `topics delete`, `accounts remove`, protected account
+   overrides).
 
 Confirmation rules:
 
@@ -251,7 +252,7 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `topics` | `rename` | `write` | Rename an existing forum topic (`--new-title`). | `telegram-assistant topics rename ...` |
 | `topics` | `edit` | `write` | Edit topic title, `--icon-emoji-id`, closed, or hidden state. | `telegram-assistant topics edit ...` |
 | `topics` | `pin` | `write` | Pin (`--pinned`) or unpin (`--unpin`) a forum topic. | `telegram-assistant topics pin ...` |
-| `topics` | `delete` | `destructive` | Permanently delete a forum topic and its entire message history (DELETE-gated). | `telegram-assistant topics delete ...` |
+| `topics` | `delete` | `destructive` | Permanently delete a forum topic and its entire message history (`--force`, DELETE-gated). | `telegram-assistant topics delete ...` |
 | `topics` | `toggle-general` | `write` | Hide (`--hidden`) or show (`--show`) the General forum topic (`topic_id=1`). | `telegram-assistant topics toggle-general ...` |
 | `members` | `bulk-add` | `destructive` | Add one or many users to a supergroup, optionally as admin. | `telegram-assistant members bulk-add ...` |
 | `members` | `bulk-remove` | `destructive` | Kick (`ban_unban`) or permanently ban (`ban`) users (`--yes`, `--force` for protected). | `telegram-assistant members bulk-remove ...` |
@@ -280,7 +281,7 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `chats` | `inspect` | `read` | Read chat metadata (`kind`, `ttl_period`, `about`, counts, `my_admin_rights`, `default_banned_rights`, `--raw`). | `telegram-assistant chats inspect ...` |
 | `chats` | `set-ttl` | `write` | Change auto-delete period (`--ttl off\|<int><s\|m\|h\|d\|w>`, e.g. `1d`, `7d`, `93d`; CLI-only, posts service message). | `telegram-assistant chats set-ttl ...` |
 | `chats` | `edit-about` | `write` | Update chat description/about text (up to 255 chars). | `telegram-assistant chats edit-about ...` |
-| `chats` | `leave` | `write` | Leave a group/supergroup/channel. | `telegram-assistant chats leave ...` |
+| `chats` | `leave` | `write` | Leave a group/supergroup/channel (`--force` if creator; leaving transfers ownership). | `telegram-assistant chats leave ...` |
 | `chats` | `settings` | `write` | Toggle slowmode, noforwards, prehistory, participants hidden, antispam, join rules, forum, signatures, or discussion group. | `telegram-assistant chats settings ...` |
 | `chats` | `default-rights` | `write` | Patch default member permissions (`--allow-*`/`--block-*`, 22 flags; preserves unspecified flags; basic & supergroups). | `telegram-assistant chats default-rights ...` |
 | `chats` | `archive` | `write` | Archive (`--archive`) or unarchive (`--unarchive`) a chat. | `telegram-assistant chats archive ...` |
@@ -288,9 +289,9 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `chats` | `set-photo` | `write` | Set or replace a group/supergroup avatar (`--photo`, `.jpg/.png/.webp`, <=10 MiB). | `telegram-assistant chats set-photo ...` |
 | `chats` | `delete-photo` | `write` | Remove a group/supergroup avatar photo. | `telegram-assistant chats delete-photo ...` |
 | `chats` | `future-creator` | `read` | Query which member Telegram would promote to owner if the creator leaves. | `telegram-assistant chats future-creator ...` |
-| `chats` | `transfer-ownership` | `destructive` | Irreversibly transfer group/supergroup ownership to a human user (2FA `--password-env`, `--force`). | `telegram-assistant chats transfer-ownership ...` |
+| `chats` | `transfer-ownership` | `destructive` | Irreversibly transfer group/supergroup ownership to a human user (2FA `--password-env`, `--force`, DELETE-gated). | `telegram-assistant chats transfer-ownership ...` |
 | `chats` | `delete` | `destructive` | Permanently delete a supergroup/channel or basic group for all members (`--force`, DELETE-gated). | `telegram-assistant chats delete ...` |
-| `chats` | `migrate-to-supergroup` | `destructive` | Irreversibly upgrade a legacy `basic_group` to a supergroup (assigns new `-100<channel_id>`). | `telegram-assistant chats migrate-to-supergroup ...` |
+| `chats` | `migrate-to-supergroup` | `destructive` | Irreversibly upgrade a legacy `basic_group` to a supergroup (`--force`, assigns new `-100<channel_id>`). | `telegram-assistant chats migrate-to-supergroup ...` |
 | `messages` | `send` | `write` / `destructive` (mass) | Send text (`--parse-mode`, `--silent`, `--no-link-preview`), attachments (`--voice`, `--video-note`, `--force-document`, `--spoiler`, `--invert-media`), scheduled, `--rich-markdown <file.md>` article, or `--mass` fan-out. | `telegram-assistant messages send ...` |
 | `messages` | `recent` | `read` | Return recent messages from a chat (default limit 5; renders rich articles back to markdown). | `telegram-assistant messages recent ...` |
 | `messages` | `react` | `write` | Set (`--emoji`) or clear (`--clear`) an emoji reaction (`--message-id`). | `telegram-assistant messages react ...` |

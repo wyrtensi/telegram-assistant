@@ -147,28 +147,28 @@ _RESTRICT_POLARITY_DESC = (
 
 class MemberRestrictBody(_MemberModerationBaseBody):
     until_date: datetime | int | None = None
-    send_messages: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
-    send_media: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
-    send_stickers: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
-    send_gifs: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
-    send_games: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
-    send_inline: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
-    embed_links: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
-    send_polls: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
-    change_info: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
-    invite_users: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
-    pin_messages: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
-    manage_topics: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
-    send_photos: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
-    send_videos: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
-    send_roundvideos: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
-    send_audios: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
-    send_voices: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
-    send_docs: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
-    send_plain: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
-    edit_rank: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
-    send_reactions: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
-    manage_linked_peers: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_messages: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_media: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_stickers: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_gifs: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_games: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_inline: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    restrict_embed_links: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_polls: bool = Field(default=True, description=_RESTRICT_POLARITY_DESC)
+    restrict_change_info: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    restrict_invite_users: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    restrict_pin_messages: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    restrict_manage_topics: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_photos: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_videos: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_roundvideos: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_audios: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_voices: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_docs: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_plain: bool | None = Field(default=None, description=_RESTRICT_POLARITY_DESC)
+    restrict_edit_rank: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    restrict_send_reactions: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
+    restrict_manage_linked_peers: bool = Field(default=False, description=_RESTRICT_POLARITY_DESC)
     force: bool = False
 
 
@@ -515,6 +515,7 @@ def build_router() -> APIRouter:
                 protected = protected_user_set(
                     config=config.telegram,
                     plugins=request.app.state.plugin_registry,
+                    extra_protected=getattr(request.app.state, "extra_protected_accounts", None),
                 )
                 blocked: list[str] = []
                 try:
@@ -635,13 +636,19 @@ def build_router() -> APIRouter:
         config = getattr(request.app.state, "config", None)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None) if config is not None else None
+        extra_protected = getattr(request.app.state, "extra_protected_accounts", None)
         protected = (
             protected_user_set(
                 config=config.telegram,
                 plugins=getattr(request.app.state, "plugin_registry", None),
+                extra_protected=extra_protected,
             )
             if config is not None and getattr(config, "telegram", None) is not None
-            else set()
+            else (
+                protected_user_set(config=None, extra_protected=extra_protected)
+                if extra_protected
+                else set()
+            )
         )
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)
@@ -701,13 +708,19 @@ def build_router() -> APIRouter:
         config = getattr(request.app.state, "config", None)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None) if config is not None else None
+        extra_protected = getattr(request.app.state, "extra_protected_accounts", None)
         protected = (
             protected_user_set(
                 config=config.telegram,
                 plugins=getattr(request.app.state, "plugin_registry", None),
+                extra_protected=extra_protected,
             )
             if config is not None and getattr(config, "telegram", None) is not None
-            else set()
+            else (
+                protected_user_set(config=None, extra_protected=extra_protected)
+                if extra_protected
+                else set()
+            )
         )
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)
@@ -718,28 +731,28 @@ def build_router() -> APIRouter:
                 chat_id=resolved_chat_id,
                 user=body.user,
                 until_date=body.until_date,
-                send_messages=body.send_messages,
-                send_media=body.send_media,
-                send_stickers=body.send_stickers,
-                send_gifs=body.send_gifs,
-                send_games=body.send_games,
-                send_inline=body.send_inline,
-                embed_links=body.embed_links,
-                send_polls=body.send_polls,
-                change_info=body.change_info,
-                invite_users=body.invite_users,
-                pin_messages=body.pin_messages,
-                manage_topics=body.manage_topics,
-                send_photos=body.send_photos,
-                send_videos=body.send_videos,
-                send_roundvideos=body.send_roundvideos,
-                send_audios=body.send_audios,
-                send_voices=body.send_voices,
-                send_docs=body.send_docs,
-                send_plain=body.send_plain,
-                edit_rank=body.edit_rank,
-                send_reactions=body.send_reactions,
-                manage_linked_peers=body.manage_linked_peers,
+                send_messages=body.restrict_send_messages,
+                send_media=body.restrict_send_media,
+                send_stickers=body.restrict_send_stickers,
+                send_gifs=body.restrict_send_gifs,
+                send_games=body.restrict_send_games,
+                send_inline=body.restrict_send_inline,
+                embed_links=body.restrict_embed_links,
+                send_polls=body.restrict_send_polls,
+                change_info=body.restrict_change_info,
+                invite_users=body.restrict_invite_users,
+                pin_messages=body.restrict_pin_messages,
+                manage_topics=body.restrict_manage_topics,
+                send_photos=body.restrict_send_photos,
+                send_videos=body.restrict_send_videos,
+                send_roundvideos=body.restrict_send_roundvideos,
+                send_audios=body.restrict_send_audios,
+                send_voices=body.restrict_send_voices,
+                send_docs=body.restrict_send_docs,
+                send_plain=body.restrict_send_plain,
+                edit_rank=body.restrict_edit_rank,
+                send_reactions=body.restrict_send_reactions,
+                manage_linked_peers=body.restrict_manage_linked_peers,
                 dry_run=body.dry_run,
                 protected_users=protected,
                 force=body.force,
@@ -901,13 +914,19 @@ def build_router() -> APIRouter:
         config = getattr(request.app.state, "config", None)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None) if config is not None else None
+        extra_protected = getattr(request.app.state, "extra_protected_accounts", None)
         protected = (
             protected_user_set(
                 config=config.telegram,
                 plugins=getattr(request.app.state, "plugin_registry", None),
+                extra_protected=extra_protected,
             )
             if config is not None and getattr(config, "telegram", None) is not None
-            else set()
+            else (
+                protected_user_set(config=None, extra_protected=extra_protected)
+                if extra_protected
+                else set()
+            )
         )
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)

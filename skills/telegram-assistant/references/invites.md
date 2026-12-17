@@ -143,7 +143,11 @@ always refer to links using placeholders like `<invite_link>` or `<invite_hash>`
 
 - Extract: `--link <invite_link_or_hash>`.
 - Required flags: `--link`.
-- From config: none.
+- From config: none (remote surfaces enforce `telegram.invite_min_interval_seconds`
+  / `telegram.invite_daily_limit` pacing and account quarantine; HTTP
+  `POST /telegram/invites/join` is disabled by default with `403` unless
+  `telegram.allow_remote_invite_join: true`, and MCP `telegram_invites_join`
+  requires the `telegram:admin` scope).
 - Temp file: no.
 - Automation: run `invites check` first if the target chat is unknown, then
   `invites join --dry-run`.

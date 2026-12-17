@@ -210,9 +210,14 @@ async def test_delete_topic_requires_delete_permission_and_supports_dry_run() ->
         resolved_keys=("telegram_chat_id", "telegram_topic_id"),
     )
     assert dry["warnings"]
+    assert any("force=true" in w.lower() for w in dry["warnings"])
     assert backend.calls == []
 
-    res = await delete_topic(-1001, 7, backend=backend, authorizer=deleter)
+    with pytest.raises(ValueError, match="force=True"):
+        await delete_topic(-1001, 7, backend=backend, authorizer=deleter)
+    assert backend.calls == []
+
+    res = await delete_topic(-1001, 7, force=True, backend=backend, authorizer=deleter)
     assert isinstance(res, TopicDeleteResult)
     assert res.deleted is True
     assert res.status == "deleted"

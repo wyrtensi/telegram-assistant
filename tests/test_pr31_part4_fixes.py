@@ -663,10 +663,14 @@ def test_single_member_moderation_passes_pacer_and_mcp_defaults_and_docs(
     for flag in ("delete_messages", "change_info", "manage_call", "other"):
         assert bot_props[flag]["default"] is False, f"{flag} should default to False"
 
-    # Part 4 #11: polarity descriptions on MemberRestrictBody and MCP docstring
-    for field_name, field_info in MemberRestrictBody.model_fields.items():
-        if field_name.startswith(("send_", "embed_", "change_", "invite_", "pin_", "manage_", "edit_")):
-            assert field_info.description and "RESTRICT/FORBID" in field_info.description
+    # Part 4 #11: polarity descriptions on MemberRestrictBody (restrict_* fields) and MCP docstring
+    restrict_fields = [
+        name for name in MemberRestrictBody.model_fields if name.startswith("restrict_")
+    ]
+    assert len(restrict_fields) == 22
+    for field_name in restrict_fields:
+        field_info = MemberRestrictBody.model_fields[field_name]
+        assert field_info.description and "RESTRICT/FORBID" in field_info.description
     restrict_doc = tools["telegram_members_restrict"].description or ""
     assert "RESTRICT" in restrict_doc and "allow_*" in restrict_doc
 

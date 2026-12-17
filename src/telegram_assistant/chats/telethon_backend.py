@@ -636,10 +636,13 @@ class TelethonChatManageBackend:
                 return None
             self._raise_translated(exc)
 
-    async def get_chat_about(self, *, chat_id: int) -> str | None:
-        info = await TelethonChatInspectBackend(self._client).inspect_chat(
-            chat_id=chat_id, raw=False
+    async def inspect_chat(self, *, chat_id: int, raw: bool = False) -> ChatInfo:
+        return await TelethonChatInspectBackend(self._client).inspect_chat(
+            chat_id=chat_id, raw=raw
         )
+
+    async def get_chat_about(self, *, chat_id: int) -> str | None:
+        info = await self.inspect_chat(chat_id=chat_id, raw=False)
         return info.about
 
     async def edit_chat_about(self, *, chat_id: int, about: str) -> None:

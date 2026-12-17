@@ -1678,23 +1678,29 @@ def _replay_bulk_remove(
 
 
 def protected_user_set(
-    *, config: TelegramConfig, plugins: PluginRegistry | None = None
+    *,
+    config: TelegramConfig | None = None,
+    plugins: PluginRegistry | None = None,
+    extra_protected: Iterable[str] | None = None,
 ) -> set[str]:
     """Normalized references of users considered 'technical' for the --force guard.
 
-    Includes every configured reserve admin/member plus any accounts an active
-    plugin marks as protected (e.g. the Planfix plugin's ``@planfix_bot``). Each
-    reference is normalized via :func:`normalize_user_ref` so the guard catches
+    Includes every configured reserve admin/member, any accounts an active
+    plugin marks as protected (e.g. the Planfix plugin's ``@planfix_bot``), and
+    any additional references supplied via ``extra_protected``. Each reference
+    is normalized via :func:`normalize_user_ref` so the guard catches
     case/whitespace variants of the same identity.
     """
     if plugins is None:
         plugins = PluginRegistry()
     protected: set[str] = set()
-    candidates = (
-        list(config.reserve_admins)
-        + list(config.reserve_members)
-        + list(plugins.protected_accounts())
-    )
+    candidates: list[str] = []
+    if config is not None:
+        candidates.extend(config.reserve_admins)
+        candidates.extend(config.reserve_members)
+    candidates.extend(plugins.protected_accounts())
+    if extra_protected is not None:
+        candidates.extend(extra_protected)
     for u in candidates:
         try:
             protected.add(normalize_user_ref(u).value)

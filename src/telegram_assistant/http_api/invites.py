@@ -35,6 +35,7 @@ from telegram_assistant.invites import (
     revoke_invite_link,
 )
 from telegram_assistant.invites.service import _UNSET
+from telegram_assistant.messages.pacing import Pacer
 from telegram_assistant.worker.queue import FloodWaitError
 
 
@@ -129,6 +130,25 @@ def _folder_backend_optional(request: Request) -> FolderBackend | None:
     if factory is None:
         return None
     return factory(request)
+
+
+def _build_invite_pacer(request: Request) -> Pacer | None:
+    config = getattr(request.app.state, "config", None)
+    tg = getattr(config, "telegram", None) if config is not None else None
+    if tg is None:
+        return None
+    min_interval = float(getattr(tg, "invite_min_interval_seconds", 0.0) or 0.0)
+    daily_limit = int(getattr(tg, "invite_daily_limit", 0) or 0)
+    jitter_ratio = float(getattr(tg, "pacing_jitter_ratio", 0.0) or 0.0)
+    if min_interval <= 0.0 and daily_limit <= 0:
+        return None
+    rate_gate = getattr(request.app.state, "rate_gate_store", None)
+    return Pacer(
+        rate_gate,
+        min_interval_seconds=min_interval,
+        jitter_ratio=jitter_ratio,
+        daily_limit=daily_limit,
+    )
 
 
 def _translate_flood_wait(exc: FloodWaitError) -> HTTPException:
@@ -385,12 +405,27 @@ def build_router() -> APIRouter:
 
     @router.post("/join")
     async def join(body: InviteJoinBody, request: Request) -> dict[str, Any]:
+        config = getattr(request.app.state, "config", None)
+        tg = getattr(config, "telegram", None) if config is not None else None
+        if not bool(getattr(tg, "allow_remote_invite_join", False)):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "Remote /invites/join is disabled by default; "
+                    "set telegram.allow_remote_invite_join: true to enable"
+                ),
+            )
         backend = _invite_backend_or_503(request)
+        rate_gate = getattr(request.app.state, "rate_gate_store", None)
+        account_id = getattr(config, "account_id", None) if config is not None else None
         try:
             result = await join_by_invite_link(
                 body.link_or_hash,
                 backend=backend,
                 dry_run=body.dry_run,
+                pacer=_build_invite_pacer(request),
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except Exception as exc:
             raise _handle_domain_error(exc) from exc
