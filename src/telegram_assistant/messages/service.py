@@ -1014,6 +1014,7 @@ async def send_message(
         )
 
     operation_id = begin.operation.id
+    side_effect_started = False
     # When a downloader is supplied, ``file_urls`` are fetched to local temp
     # files first and the local paths replace the URLs in the attachment list;
     # base64 attachments are decoded into a temp dir. Both are cleaned up in the
@@ -1065,6 +1066,7 @@ async def send_message(
                 extra["spoiler"] = True
             if request.invert_media:
                 extra["invert_media"] = True
+            side_effect_started = True
             raw_id = await backend.send_message(
                 chat_id=request.telegram_chat_id,
                 text=request.text,
@@ -1088,6 +1090,9 @@ async def send_message(
             )
             raise
         except FloodWaitError as exc:
+            if not side_effect_started or getattr(exc, "attempts", None) == 0:
+                store.delete_operation(operation_id)
+                raise
             # FLOOD_WAIT is transient — marking the op `failed` would lock the
             # idempotency key on a terminal state and the retry would surface
             # MessageSendFailed forever. Mark needs_review so an operator can

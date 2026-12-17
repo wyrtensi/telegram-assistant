@@ -20,6 +20,7 @@ from telegram_assistant.telegram_client.accounts import (
     AccountSelectionError,
     RoleAssignmentNotFound,
     RoleSelectionError,
+    collect_sibling_protected_accounts,
     has_account_registry,
     probe_role_manager,
 )
@@ -38,7 +39,7 @@ async def _const_async(value: str) -> str:
 
 class AccountRuntime:
     def __init__(self, config, *, database_path: Path | None = None, legacy_app=None):
-        self.registry = AccountRegistry(config)
+        self.registry = AccountRegistry(config, database_path=database_path)
         self.database_path = database_path
         self._legacy_app = legacy_app
         self._apps = {}
@@ -140,6 +141,9 @@ class AccountRuntime:
                     session_manager=manager,
                     database_path=self.database_path,
                     _account_child=True,
+                )
+                child.state.extra_protected_accounts = collect_sibling_protected_accounts(
+                    self.registry.config, self.database_path
                 )
                 await self._lifespans.enter_async_context(child.router.lifespan_context(child))
                 self._apps[selected] = child

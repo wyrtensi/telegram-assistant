@@ -641,6 +641,7 @@ async def _execute_create(
     pacer: Pacer | None = None,
     account_id: str | None = None,
     sleep: SleepFn | None = None,
+    _side_effect_state: dict[str, bool] | None = None,
 ) -> GroupCreateResult:
     invite_only = _validate_invite_only(
         request=request, config=config, plugins=plugins
@@ -684,6 +685,8 @@ async def _execute_create(
     has_enable_forum = hasattr(backend, "enable_forum")
 
     async def _do_create_supergroup() -> int:
+        if _side_effect_state is not None:
+            _side_effect_state["started"] = True
         return await backend.create_supergroup(
             title=effective_title,
             about=request.about,
@@ -1145,6 +1148,7 @@ async def create_group(
             )
 
     operation_id = begin.operation.id
+    side_effect_state: dict[str, bool] = {"started": False}
     try:
         result = await _execute_create(
             backend=backend,
@@ -1155,6 +1159,7 @@ async def create_group(
             pacer=pacer,
             account_id=account_id,
             sleep=sleep,
+            _side_effect_state=side_effect_state,
         )
     except BudgetExceededError:
         # Budget check fires before any Telegram RPC — drop the just-opened
@@ -1178,6 +1183,9 @@ async def create_group(
         op = store.mark_needs_review(operation_id, str(exc))
         raise GroupCreateNeedsReview(str(exc)) from exc
     except FloodWaitError as exc:
+        if not side_effect_state["started"] or getattr(exc, "attempts", None) == 0:
+            store.delete_operation(operation_id)
+            raise
         # The supergroup is already live on Telegram by the time member
         # population hits FLOOD_WAIT. Marking the operation `failed` would
         # leave a half-populated chat with no clear path forward; promote it

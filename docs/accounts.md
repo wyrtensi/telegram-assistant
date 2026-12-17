@@ -372,7 +372,7 @@ and `/watcher/webhooks/*` require bearer authentication.
   (`group_create_step_delay_seconds`), and delayed Planfix `/task` cleanup
   (`cleanup_delay_seconds`, `cleanup_jitter_ratio`). `TelethonSessionManager`
   acquires an interprocess `<session>.lock` (`FileLock`) and sets
-  `flood_sleep_threshold=0`. `PEER_FLOOD`, frozen, banned, and revoked errors
+  `flood_sleep_threshold=10` by default (configurable via `telegram.flood_sleep_threshold`). `PEER_FLOOD`, frozen, banned, and revoked errors
   classify into `AccountSafetyError`, abort bulk batches immediately, record
   account quarantine, and emit alerts. Multi-account `GET /health` uses cached
   connection/auth state without waking disconnected accounts, and `--role` CLI

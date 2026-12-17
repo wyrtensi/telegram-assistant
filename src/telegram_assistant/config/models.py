@@ -320,6 +320,8 @@ class TelegramConfig(BaseModel):
     invite_min_interval_seconds: float = Field(default=0.0, ge=0.0, le=3600.0)
     invite_daily_limit: int = Field(default=0, ge=0)
     peer_flood_quarantine_seconds: int = Field(default=86400, ge=60)
+    flood_sleep_threshold: int = Field(default=10, ge=0, le=300)
+    allow_remote_invite_join: bool = False
     auto_post_login: bool = True
     tz_offset: int | None = None
 
@@ -557,6 +559,8 @@ class TelegramAccountConfig(TelegramConfig):
     """A complete independent Telegram account configuration."""
 
     enabled: bool = True
+    username: str | None = None
+    user_id: int | None = None
 
 
 class WatcherWebhookConfig(BaseModel):

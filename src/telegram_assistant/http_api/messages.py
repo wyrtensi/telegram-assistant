@@ -30,7 +30,10 @@ from telegram_assistant.http_api.access import (
     translate_access_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
-from telegram_assistant.http_api.groups import translate_safety_or_budget_error
+from telegram_assistant.http_api.groups import (
+    translate_rate_limited_error,
+    translate_safety_or_budget_error,
+)
 from telegram_assistant.messages import (
     AttachmentError,
     Base64Attachment,
@@ -858,6 +861,8 @@ def build_router() -> APIRouter:
                 translated = translate_safety_or_budget_error(exc)
                 assert translated is not None
                 raise translated from exc
+            except FloodWaitError as exc:
+                raise translate_rate_limited_error(exc) from exc
             except ValueError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -886,6 +891,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise translate_rate_limited_error(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -918,6 +925,8 @@ def build_router() -> APIRouter:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
                 ) from exc
+            except FloodWaitError as exc:
+                raise translate_rate_limited_error(exc) from exc
             topic_name_for_log = body.topic_name
 
         try:
@@ -1030,6 +1039,8 @@ def build_router() -> APIRouter:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
             raise translated from exc
+        except FloodWaitError as exc:
+            raise translate_rate_limited_error(exc) from exc
         except MessageSendPending as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,

@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import os
 import re
 import secrets
 import shutil
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
-import yaml
 from filelock import AsyncFileLock, FileLock
+from ruamel.yaml import YAML
 
 from telegram_assistant.config.loader import CWD_CONFIG_PATH, resolve_config_path
 from telegram_assistant.config.models import AppConfig
@@ -22,22 +25,74 @@ def config_path(path: Path | None) -> Path:
     return Path(path or resolve_config_path() or CWD_CONFIG_PATH).expanduser().resolve()
 
 
-def _read(path: Path) -> dict:
+def _yaml() -> YAML:
+    yaml = YAML(typ="rt")
+    yaml.preserve_quotes = True
+    yaml.indent(mapping=2, sequence=4, offset=2)
+    yaml.width = 4096
+    return yaml
+
+
+def _plain_copy(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _plain_copy(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_plain_copy(item) for item in value]
+    return copy.deepcopy(value)
+
+
+def _iter_merged_mappings(container: Any) -> list[Mapping[Any, Any]]:
+    result: list[Mapping[Any, Any]] = []
+    for entry in getattr(container, "merge", None) or ():
+        merged = entry[1] if isinstance(entry, tuple) and len(entry) == 2 else entry
+        if isinstance(merged, Mapping):
+            result.append(merged)
+    return result
+
+
+def _count_object_refs(root: Any, target: Any, _seen_containers: set[int] | None = None) -> int:
+    if _seen_containers is None:
+        _seen_containers = set()
+    count = 1 if root is target else 0
+    if not isinstance(root, (Mapping, list)):
+        return count
+    rid = id(root)
+    if rid in _seen_containers:
+        return count
+    _seen_containers.add(rid)
+    if isinstance(root, Mapping):
+        for v in root.values():
+            count += _count_object_refs(v, target, _seen_containers)
+        for merged in _iter_merged_mappings(root):
+            count += _count_object_refs(merged, target, _seen_containers)
+    else:
+        for item in root:
+            count += _count_object_refs(item, target, _seen_containers)
+    return count
+
+
+def _is_shared_or_merged(root: Any, container: Any, key: str, value: Any) -> bool:
+    for merged in _iter_merged_mappings(container):
+        if key in merged and merged[key] is value:
+            return True
+    return _count_object_refs(root, value) > 1
+
+
+def _read(path: Path) -> Any:
     if not path.exists():
         raise ValueError("Config file does not exist")
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
+    data = _yaml().load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, Mapping):
         raise ValueError("Config must be a mapping")
     AppConfig.model_validate(data)
-    # YAML aliases must not link profile objects during edits.
-    return {k: copy.deepcopy(v) for k, v in data.items()} | {
-        "accounts": {k: copy.deepcopy(v) for k, v in data.get("accounts", {}).items()}
-    }
+    return data
 
 
-def _write(path: Path, data: dict) -> None:
+def _write(path: Path, data: Any) -> None:
     AppConfig.model_validate(data)
-    encoded = yaml.safe_dump(data, sort_keys=False, allow_unicode=True).encode("utf-8")
+    buf = io.StringIO()
+    _yaml().dump(data, buf)
+    encoded = buf.getvalue().encode("utf-8")
     fd, name = tempfile.mkstemp(prefix=".config-", dir=path.parent)
     try:
         os.chmod(name, 0o600)
@@ -194,17 +249,17 @@ async def add_account(
             raise FileExistsError("Account storage already exists")
         legacy = bool(
             data is not None
-            and not data["accounts"]
+            and not data.get("accounts")
             and not data.get("account_registry_enabled", False)
         )
         if legacy and account_id == "default":
             raise ValueError("The default ID already belongs to the legacy account")
-        if data and account_id in data["accounts"]:
+        if data and account_id in (data.get("accounts") or {}):
             raise ValueError("Account already exists")
         if data and account_id in data.get("retired_account_ids", []):
             raise ValueError("Account ID was retired; choose a new ID")
         base = (
-            copy.deepcopy(data["telegram"])
+            _plain_copy(data["telegram"])
             if data
             else {
                 "api_id": 0,
@@ -213,7 +268,7 @@ async def add_account(
                 "default_chat_folder": {"folder_name": "Clients"},
             }
         )
-        profile = copy.deepcopy(base)
+        profile = _plain_copy(base)
         profile.update(
             {
                 "api_id": api_id or metadata.get("api_id") or base.get("api_id"),
@@ -231,11 +286,18 @@ async def add_account(
                 "http": {"bearer_token": secrets.token_urlsafe(32)},
                 "accounts": {},
             }
+        accounts_map = data.get("accounts")
+        if accounts_map is None:
+            accounts_map = {}
+            data["accounts"] = accounts_map
+        elif _count_object_refs(data, accounts_map) > 1:
+            accounts_map = _plain_copy(accounts_map)
+            data["accounts"] = accounts_map
         if legacy:
-            data["accounts"]["default"] = copy.deepcopy(base)
+            accounts_map["default"] = _plain_copy(data["telegram"])
             data["default_account"] = "default"
         data["account_registry_enabled"] = True
-        data["accounts"][account_id] = profile
+        accounts_map[account_id] = profile
         if not data.get("default_account") and len(data["accounts"]) == 1:
             data["default_account"] = account_id
         AppConfig.model_validate(data)
@@ -270,10 +332,11 @@ async def add_account(
         root.mkdir(parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix=".account-", dir=root))
         moved = False
+        import_result: dict[str, Any] = {}
         try:
             if source is not None:
                 _bundle(bundle_source, stage / "originals", metadata_path)
-                await import_session(
+                import_result = await import_session(
                     source,
                     stage / "session.session",
                     format=format,
@@ -298,13 +361,29 @@ async def add_account(
         if source is not None:
             try:
                 from telegram_assistant.health import default_database_path
+                from telegram_assistant.persistence.rate_gate import RateGateStore
                 from telegram_assistant.telegram_client.accounts import AccountRegistry
+                from telegram_assistant.telegram_client.session_import import (
+                    read_session_identity,
+                )
 
                 saved_config = AppConfig.model_validate(data)
+                db_path = default_database_path(saved_config)
                 AccountRegistry(saved_config).clear_quarantine(
                     account_id,
-                    database_path=default_database_path(saved_config),
+                    database_path=db_path,
                 )
+                uid, uname = read_session_identity(session)
+                if uid is None and isinstance(import_result, dict):
+                    raw_id = import_result.get("id")
+                    if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+                        uid = raw_id
+                if uname is None and isinstance(metadata.get("username"), str):
+                    uname = metadata["username"].strip().lstrip("@") or None
+                if uid is not None or uname is not None:
+                    RateGateStore(db_path).record_account_identity(
+                        account_id, user_id=uid, username=uname
+                    )
             except Exception:
                 pass
         return {"status": "added", **result}
@@ -329,9 +408,15 @@ def modify_account(
 
     def perform() -> dict:
         data = _read(path)
-        accounts = data["accounts"]
+        accounts = data.get("accounts")
+        if accounts is None:
+            accounts = {}
+            data["accounts"] = accounts
+        elif _count_object_refs(data, accounts) > 1:
+            accounts = _plain_copy(accounts)
+            data["accounts"] = accounts
         if not accounts and not data.get("account_registry_enabled", False):
-            accounts["default"] = copy.deepcopy(data["telegram"])
+            accounts["default"] = _plain_copy(data["telegram"])
             data.setdefault("default_account", "default")
         if account_id not in accounts:
             raise ValueError("Unknown account")
@@ -341,8 +426,16 @@ def modify_account(
             if any(account_id in ids for ids in roles.values()):
                 raise ValueError("Account is assigned to a role; unassign it first")
             del accounts[account_id]
-            data.setdefault("retired_account_ids", []).append(account_id)
+            retired = data.get("retired_account_ids")
+            if retired is None:
+                data["retired_account_ids"] = [account_id]
+            elif _count_object_refs(data, retired) > 1:
+                data["retired_account_ids"] = [*retired, account_id]
+            else:
+                retired.append(account_id)
         elif action in ("enable", "disable"):
+            if _count_object_refs(data, accounts[account_id]) > 1:
+                accounts[account_id] = _plain_copy(accounts[account_id])
             accounts[account_id]["enabled"] = action == "enable"
         elif action == "set-default":
             if not accounts[account_id].get("enabled", True):
@@ -351,9 +444,22 @@ def modify_account(
         elif action in ("assign-role", "unassign-role"):
             if not role or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", role):
                 raise ValueError("Invalid role")
-            roles = data.setdefault("roles", {})
-            ids = list(roles.get(role, []))
-            roles[role] = ids
+            roles = data.get("roles")
+            if roles is None:
+                roles = {}
+                data["roles"] = roles
+            elif _count_object_refs(data, roles) > 1:
+                roles = _plain_copy(roles)
+                data["roles"] = roles
+            existing = roles.get(role)
+            if existing is None:
+                ids: list[str] = []
+                roles[role] = ids
+            elif _count_object_refs(data, existing) > 1:
+                ids = list(existing)
+                roles[role] = ids
+            else:
+                ids = existing
             if action == "assign-role" and account_id not in ids:
                 ids.append(account_id)
             elif action == "unassign-role" and account_id in ids:
@@ -398,11 +504,28 @@ def append_access_rule(
         data = _read(path)
         model = AppConfig.model_validate(data)
         selected, _ = resolve_account(model, account_id)
-        telegram = data["accounts"][selected] if has_account_registry(model) else data["telegram"]
+        use_registry = has_account_registry(model)
+        telegram = data["accounts"][selected] if use_registry else data["telegram"]
+        if _count_object_refs(data, telegram) > 1:
+            telegram = _plain_copy(telegram)
+            if use_registry:
+                data["accounts"][selected] = telegram
+            else:
+                data["telegram"] = telegram
         access = telegram.get("access")
         if access is None:
             access = {"rules": []}
             telegram["access"] = access
-        access.setdefault("rules", []).append(copy.deepcopy(rule))
+        elif _is_shared_or_merged(data, telegram, "access", access):
+            access = _plain_copy(access)
+            telegram["access"] = access
+        rules = access.get("rules")
+        if rules is None:
+            rules = []
+            access["rules"] = rules
+        elif _is_shared_or_merged(data, access, "rules", rules):
+            rules = _plain_copy(rules)
+            access["rules"] = rules
+        rules.append(_plain_copy(rule))
         _write(path, data)
         return {"config_path": str(path), "rule_count": len(access["rules"])}

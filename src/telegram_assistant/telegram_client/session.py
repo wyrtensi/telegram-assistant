@@ -68,7 +68,7 @@ def _default_factory(
     catch_up: bool = False,
     auto_post_login: bool = True,
     tz_offset: int | None = None,
-    flood_sleep_threshold: int = 0,
+    flood_sleep_threshold: int = 10,
 ) -> _TelethonLike:
     # Imported lazily so tests do not require Telethon to be installed or for
     # the import to succeed before they are able to swap in a mock factory.
@@ -110,6 +110,9 @@ class TelethonSessionManager:
         client_factory: ClientFactory | None = None,
         lock_session: bool | None = None,
         lock_timeout_seconds: float = DEFAULT_SESSION_LOCK_TIMEOUT_SECONDS,
+        account_id: str | None = None,
+        database_path: Path | None = None,
+        identity_recorder: Callable[[int | None, str | None], None] | None = None,
     ) -> None:
         self._config = telegram_config
         self._factory: ClientFactory = client_factory or _default_factory
@@ -119,6 +122,9 @@ class TelethonSessionManager:
         self._before_connect = None
         self._lock_session = lock_session
         self._lock_timeout = max(float(lock_timeout_seconds), 0.0)
+        self._account_id = account_id
+        self._database_path = Path(database_path) if database_path is not None else None
+        self._identity_recorder = identity_recorder
         self._session_file_lock: FileLock | None = None
         self._last_authorized: bool | None = None
         self._last_auth_checked_at: float = 0.0
@@ -154,6 +160,38 @@ class TelethonSessionManager:
                 return False
         return True
 
+    def _record_identity(self, me: Any) -> None:
+        if me is None:
+            return
+        raw_id = getattr(me, "id", None)
+        user_id = (
+            int(raw_id)
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0
+            else None
+        )
+        raw_username = getattr(me, "username", None)
+        username = (
+            raw_username.strip().lstrip("@") or None
+            if isinstance(raw_username, str)
+            else None
+        )
+        if user_id is None and username is None:
+            return
+        try:
+            if self._identity_recorder is not None:
+                self._identity_recorder(user_id, username)
+                return
+            if self._database_path is not None:
+                from telegram_assistant.persistence.rate_gate import RateGateStore
+
+                RateGateStore(self._database_path).record_account_identity(
+                    self._account_id or "default",
+                    user_id=user_id,
+                    username=username,
+                )
+        except Exception:
+            logger.debug("failed to persist account identity", exc_info=True)
+
     def record_authorized(
         self,
         authorized: bool,
@@ -166,6 +204,8 @@ class TelethonSessionManager:
         self._last_auth_checked_at = float(now) if now is not None else time.monotonic()
         if me is not None or not authorized:
             self._last_me = me
+        if me is not None and authorized:
+            self._record_identity(me)
 
     def _should_acquire_file_lock(self, session_file: Path) -> bool:
         if self._lock_session is False:
@@ -235,6 +275,9 @@ class TelethonSessionManager:
                     factory_kwargs["catch_up"] = True
                 factory_kwargs["auto_post_login"] = getattr(
                     self._config, "auto_post_login", True
+                )
+                factory_kwargs["flood_sleep_threshold"] = getattr(
+                    self._config, "flood_sleep_threshold", 10
                 )
                 tz_offset = getattr(self._config, "tz_offset", None)
                 if tz_offset is not None:

@@ -51,6 +51,15 @@ CREATE INDEX IF NOT EXISTS idx_operation_budgets_scope_time
 ON operation_budgets(scope, recorded_at)
 """
 
+_ACCOUNT_IDENTITIES_DDL = """
+CREATE TABLE IF NOT EXISTS account_identities (
+    account_id TEXT PRIMARY KEY,
+    user_id INTEGER,
+    username TEXT,
+    updated_at REAL NOT NULL
+)
+"""
+
 
 class RateGateStore:
     """SQLite-backed slot reservation, quarantine, and budget state."""
@@ -69,6 +78,7 @@ class RateGateStore:
             conn.execute(_ACCOUNT_QUARANTINE_DDL)
             conn.execute(_OPERATION_BUDGETS_DDL)
             conn.execute(_OPERATION_BUDGETS_IDX)
+            conn.execute(_ACCOUNT_IDENTITIES_DDL)
             conn.execute("COMMIT")
 
     @contextlib.contextmanager
@@ -331,6 +341,65 @@ class RateGateStore:
                 (scope, current),
             )
             conn.execute("COMMIT")
+
+    def record_account_identity(
+        self,
+        account_id: str,
+        *,
+        user_id: int | None = None,
+        username: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Persist resolved Telegram identity (user_id / username) for ``account_id``."""
+        if not account_id:
+            raise ValueError("account_id must be non-empty")
+        clean_uid = (
+            int(user_id)
+            if user_id is not None and not isinstance(user_id, bool)
+            else None
+        )
+        clean_uname = (
+            username.strip().lstrip("@") or None
+            if isinstance(username, str)
+            else None
+        )
+        if clean_uid is None and clean_uname is None:
+            return
+        updated = float(now) if now is not None else time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO account_identities (account_id, user_id, username, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    user_id = COALESCE(excluded.user_id, account_identities.user_id),
+                    username = COALESCE(excluded.username, account_identities.username),
+                    updated_at = excluded.updated_at
+                """,
+                (account_id, clean_uid, clean_uname, updated),
+            )
+            conn.execute("COMMIT")
+
+    def list_account_identities(self) -> list[dict[str, Any]]:
+        """Return all persisted technical account identities."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT account_id, user_id, username, updated_at
+                FROM account_identities
+                ORDER BY account_id ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "account_id": str(row["account_id"]),
+                "user_id": None if row["user_id"] is None else int(row["user_id"]),
+                "username": None if row["username"] is None else str(row["username"]),
+                "updated_at": float(row["updated_at"]),
+            }
+            for row in rows
+        ]
 
 
 __all__ = ["RateGateStore"]

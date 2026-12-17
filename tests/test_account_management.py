@@ -384,3 +384,71 @@ def test_add_account_default_storage_is_relative_to_config_dir_not_cwd(tmp_path,
     assert Path(result["session_path"]) == expected_dir / "session.session"
     assert expected_dir.is_dir()
     assert not (other_cwd / "accounts").exists()
+
+
+def test_round_trip_preserves_comments_blank_lines_anchors_and_isolates_merge_mutations(
+    tmp_path: Path,
+) -> None:
+    from telegram_assistant.account_management import append_access_rule
+    from telegram_assistant.config import load_config
+
+    config = tmp_path / "config.yml"
+    config.write_text(
+        """# Top-level deployment comment
+telegram: &base_telegram
+  api_id: 12345  # inline api_id comment
+  api_hash: "shared-secret-hash"
+  session_path: "data/default.session"
+  main_account_label: "Base"
+  default_chat_folder:
+    folder_name: "Clients"
+  access:
+    rules:
+      - folder: "Clients"
+        permission: read
+
+# Accounts section comment
+accounts:
+  creator:
+    <<: *base_telegram
+    enabled: true
+    session_path: "data/creator.session"  # creator session
+  worker:
+    <<: *base_telegram
+    enabled: true
+    session_path: "data/worker.session"
+
+default_account: worker
+
+http:
+  bearer_token: "test-bearer-token"
+""",
+        encoding="utf-8",
+    )
+
+    modify_account("disable", "creator", config=config)
+    modify_account("enable", "creator", config=config)
+    modify_account("set-default", "creator", config=config)
+    modify_account("assign-role", "creator", role="ops", config=config)
+    modify_account("unassign-role", "creator", role="ops", config=config)
+    asyncio.run(add_account("third", config=config, accounts_dir=tmp_path / "accounts"))
+    append_access_rule({"chat": -1001, "permission": "write"}, account_id="creator", config=config)
+    modify_account("remove", "third", config=config)
+
+    rendered = config.read_text(encoding="utf-8")
+    assert "# Top-level deployment comment" in rendered
+    assert "# inline api_id comment" in rendered
+    assert "# Accounts section comment" in rendered
+    assert "# creator session" in rendered
+    assert "&base_telegram" in rendered
+    assert "<<: *base_telegram" in rendered
+    assert "\n\n# Accounts section comment" in rendered
+
+    parsed = load_config(config)
+    assert parsed.accounts["creator"].access is not None
+    assert len(parsed.accounts["creator"].access.rules) == 2
+    # Shared anchor and sibling account were NOT mutated by creator's access rule
+    assert parsed.telegram.access is not None
+    assert len(parsed.telegram.access.rules) == 1
+    assert parsed.accounts["worker"].access is not None
+    assert len(parsed.accounts["worker"].access.rules) == 1

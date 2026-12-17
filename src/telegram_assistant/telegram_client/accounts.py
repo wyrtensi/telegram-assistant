@@ -155,10 +155,12 @@ class AccountRegistry:
         *,
         client_factory: ClientFactory | None = None,
         rate_gate: RateGateStore | None = None,
+        database_path: Path | None = None,
     ):
         self.config = config
         self._factory = client_factory
         self._rate_gate = rate_gate
+        self._database_path = Path(database_path) if database_path is not None else None
         self._managers: dict[str, TelethonSessionManager] = {}
         self._role_stores: dict[Path, RoleAssignmentStore] = {}
         self._rate_gate_stores: dict[tuple[Path, str], RateGateStore] = {}
@@ -172,7 +174,13 @@ class AccountRegistry:
         with self._lock:
             if selected not in self._managers:
                 self._managers[selected] = TelethonSessionManager(
-                    effective.telegram, client_factory=self._factory
+                    effective.telegram,
+                    client_factory=self._factory,
+                    account_id=selected,
+                    database_path=self._database_path,
+                    identity_recorder=lambda uid, uname, _acc=selected: self.record_account_identity(
+                        _acc, user_id=uid, username=uname
+                    ),
                 )
             return self._managers[selected]
 
@@ -276,6 +284,43 @@ class AccountRegistry:
                     store.clear_quarantine(account_id)
                 except (OSError, sqlite3.Error):
                     pass
+
+    def record_account_identity(
+        self,
+        account_id: str,
+        *,
+        user_id: int | None = None,
+        username: str | None = None,
+        database_path: Path | None = None,
+    ) -> None:
+        if self._rate_gate is not None:
+            self._rate_gate.record_account_identity(
+                account_id, user_id=user_id, username=username
+            )
+            return
+        db_path = database_path if database_path is not None else self._database_path
+        if db_path is None:
+            return
+        store = self._get_rate_gate_store(db_path, account_id="default", create=True)
+        if store is not None:
+            store.record_account_identity(
+                account_id, user_id=user_id, username=username
+            )
+
+    def list_account_identities(
+        self,
+        *,
+        database_path: Path | None = None,
+    ) -> list[dict[str, Any]]:
+        if self._rate_gate is not None:
+            return self._rate_gate.list_account_identities()
+        db_path = database_path if database_path is not None else self._database_path
+        if db_path is None:
+            return []
+        store = self._get_rate_gate_store(db_path, account_id="default", create=False)
+        if store is None:
+            return []
+        return store.list_account_identities()
 
     def list_accounts(self) -> list[dict[str, object]]:
         accounts = _accounts(self.config)
@@ -568,3 +613,69 @@ class AccountRegistry:
         errors = [result for result in results if isinstance(result, BaseException)]
         if errors:
             raise BaseExceptionGroup("Account disconnect failed", errors)
+
+
+def collect_sibling_protected_accounts(
+    config: AppConfig, database_path: Path | None = None
+) -> frozenset[str]:
+    """Return normalized identifiers for all sibling technical accounts.
+
+    Combines configured ``username``, ``user_id``, ``reserve_admins``, and
+    ``reserve_members`` across ``config.telegram`` and ``config.accounts`` with
+    any persisted ``account_identities`` in ``database_path``.
+    """
+    from telegram_assistant.members.service import normalize_user_ref
+
+    protected: set[str] = set()
+
+    def _add_ref(raw: str | int | None) -> None:
+        if raw is None:
+            return
+        text = str(raw).strip()
+        if not text:
+            return
+        try:
+            protected.add(normalize_user_ref(text).value)
+        except ValueError:
+            pass
+
+    profiles: list[Any] = [config.telegram, *config.accounts.values()]
+    for profile in profiles:
+        if isinstance(profile, dict):
+            uname = profile.get("username")
+            uid = profile.get("user_id")
+            r_admins = profile.get("reserve_admins") or ()
+            r_members = profile.get("reserve_members") or ()
+        else:
+            uname = getattr(profile, "username", None)
+            uid = getattr(profile, "user_id", None)
+            r_admins = getattr(profile, "reserve_admins", ()) or ()
+            r_members = getattr(profile, "reserve_members", ()) or ()
+        if isinstance(uname, str) and uname.strip():
+            _add_ref(f"@{uname.strip().lstrip('@')}")
+        if uid is not None and not isinstance(uid, bool):
+            _add_ref(str(int(uid)))
+        for entry in r_admins:
+            _add_ref(entry)
+        for entry in r_members:
+            _add_ref(entry)
+
+    db_path = (
+        Path(database_path)
+        if database_path is not None
+        else default_database_path(config)
+    )
+    if db_path.exists():
+        try:
+            store = RateGateStore(db_path, account_id="default")
+            for row in store.list_account_identities():
+                uname = row.get("username")
+                uid = row.get("user_id")
+                if isinstance(uname, str) and uname.strip():
+                    _add_ref(f"@{uname.strip().lstrip('@')}")
+                if uid is not None and not isinstance(uid, bool):
+                    _add_ref(str(int(uid)))
+        except (OSError, sqlite3.Error):
+            pass
+
+    return frozenset(protected)

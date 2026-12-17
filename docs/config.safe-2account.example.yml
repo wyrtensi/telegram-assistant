@@ -40,7 +40,7 @@ telegram: &base_telegram
   # --- Anti-ban & onboarding safety knobs ---
   invite_only: true                              # Reject non-reserve human adds & disable contacts.ImportContacts
   pacing_jitter_ratio: 0.3                       # +/-30% jitter on pacing delays and scheduled waits
-  group_create_step_delay_seconds: 2.5           # Pause between create -> topics -> admin -> invite steps
+  group_create_step_delay_seconds: 1.0           # Pause between create -> topics -> admin -> invite steps
   group_create_min_interval_seconds: 300.0       # Minimum 5 minutes between group creations per account
   group_create_hourly_limit: 2                   # Hard hourly cap per account
   group_create_daily_limit: 6                    # Hard daily cap per account
@@ -152,7 +152,7 @@ plugins:
     enabled: false                               # Set true only when using @planfix_bot groups
     bot_username: "@planfix_bot"
     group_title_postfix: ""
-    cleanup_messages: true
+    cleanup_messages: false                      # Opt-in: runs in background when enabled on server
     task_reply_wait_seconds: 5
     cleanup_delay_seconds: 45.0                  # Delayed cleanup reduces delete-burst footprint
     cleanup_jitter_ratio: 0.35

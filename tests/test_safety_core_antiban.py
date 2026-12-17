@@ -161,6 +161,8 @@ def test_config_safety_and_watcher_defaults_are_non_breaking(minimal_config_yaml
     assert tg.invite_min_interval_seconds == 0.0
     assert tg.invite_daily_limit == 0
     assert tg.peer_flood_quarantine_seconds == 86400
+    assert tg.flood_sleep_threshold == 10
+    assert tg.allow_remote_invite_join is False
     assert tg.auto_post_login is True
     assert tg.tz_offset is None
 
@@ -433,7 +435,7 @@ def test_create_session_client_sets_flood_sleep_threshold_zero_and_tz_offset(
     session = tmp_path / "plain.session"
     client = create_session_client(str(session), 12345, "hash123", tz_offset=10800)
     try:
-        assert client.flood_sleep_threshold == 0
+        assert client.flood_sleep_threshold == 10
         params = client._init_request.params
         assert params is not None
         assert params.value[0].key == "tz_offset"
@@ -441,7 +443,16 @@ def test_create_session_client_sets_flood_sleep_threshold_zero_and_tz_offset(
     finally:
         client.session.close()
 
-    # Explicit override still works
+    # Explicit 0 override disables Telethon's internal flood sleep
+    client_zero = create_session_client(
+        str(tmp_path / "plain_zero.session"), 12345, "hash123", flood_sleep_threshold=0
+    )
+    try:
+        assert client_zero.flood_sleep_threshold == 0
+    finally:
+        client_zero.session.close()
+
+    # Explicit non-default override still works
     client2 = create_session_client(
         str(tmp_path / "plain2.session"), 12345, "hash123", flood_sleep_threshold=30
     )
@@ -474,12 +485,20 @@ def test_create_session_client_opentele2_auto_post_login_and_tz_offset(tmp_path:
         str(session), 100, "fallback", auto_post_login=False
     )
     try:
-        assert client.flood_sleep_threshold == 0
+        assert client.flood_sleep_threshold == 10
         assert client._auto_post_login is False
         assert client._init_request.params.value[0].key == "tz_offset"
         assert client._init_request.params.value[0].value.value == 18000
     finally:
         client.session.close()
+
+    client_zero = create_session_client(
+        str(session), 100, "fallback", auto_post_login=False, flood_sleep_threshold=0
+    )
+    try:
+        assert client_zero.flood_sleep_threshold == 0
+    finally:
+        client_zero.session.close()
 
 
 def test_ensure_code_login_profile_creates_realistic_stable_profile_and_preserves_existing(

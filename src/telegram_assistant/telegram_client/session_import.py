@@ -100,6 +100,32 @@ def load_session_profile(session_path: str | Path) -> dict[str, object]:
     return result
 
 
+def read_session_identity(session_path: str | Path) -> tuple[int | None, str | None]:
+    """Read optional ``(user_id, username)`` from a session's JSON sidecar."""
+    sidecar = session_file_path(session_path).with_suffix('.json')
+    if not sidecar.exists():
+        return None, None
+    try:
+        data = json.loads(sidecar.read_text(encoding='utf-8-sig'))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    raw_id = data.get('id') if data.get('id') is not None else data.get('user_id')
+    user_id = (
+        int(raw_id)
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0
+        else None
+    )
+    raw_username = data.get('username')
+    username = (
+        raw_username.strip().lstrip('@') or None
+        if isinstance(raw_username, str)
+        else None
+    )
+    return user_id, username
+
+
 
 def ensure_code_login_profile(
     session_path: str | Path,
@@ -167,14 +193,15 @@ def create_session_client(
     *,
     proxy: dict | None = None,
     catch_up: bool = False,
-    flood_sleep_threshold: int = 0,
+    flood_sleep_threshold: int = 10,
     auto_post_login: bool = True,
     tz_offset: int | None = None,
 ) -> Any:
     """Create a client with the imported profile; lang_pack requires opentele2.
 
-    Defaults ``flood_sleep_threshold=0`` so Telethon never silently hides
-    ``FLOOD_WAIT`` pauses from :class:`~telegram_assistant.messages.pacing.Pacer`,
+    Defaults ``flood_sleep_threshold=10`` so short Telegram ``FLOOD_WAIT``
+    pauses are absorbed automatically by Telethon while longer waits surface
+    immediately to :class:`~telegram_assistant.messages.pacing.Pacer`,
     :class:`~telegram_assistant.persistence.rate_gate.RateGateStore`, and alerts.
     """
     profile = load_session_profile(session_path)
@@ -281,12 +308,35 @@ def _write_private(path: Path, content: bytes) -> None:
         stream.write(content)
 
 
+def _record_imported_identity(
+    *,
+    account_id: str | None,
+    database_path: Path | None,
+    user_id: int | None,
+    username: str | None,
+) -> None:
+    if not account_id or database_path is None:
+        return
+    if user_id is None and username is None:
+        return
+    try:
+        from telegram_assistant.persistence.rate_gate import RateGateStore
+
+        RateGateStore(database_path).record_account_identity(
+            account_id, user_id=user_id, username=username
+        )
+    except Exception:
+        pass
+
+
 def import_session_pair(
     source: Path,
     destination: Path,
     *,
     metadata_path: Path | None = None,
     dry_run: bool = False,
+    account_id: str | None = None,
+    database_path: Path | None = None,
 ) -> dict[str, object]:
     source, destination = session_file_path(source), session_file_path(destination)
     explicit_metadata = metadata_path is not None
@@ -294,6 +344,7 @@ def import_session_pair(
     if explicit_metadata and not sidecar.exists():
         raise ValueError('Session metadata file does not exist')
     metadata = _read_metadata(sidecar) if sidecar.exists() else {}
+    _, sidecar_username = read_session_identity(sidecar) if sidecar.exists() else (None, None)
     destination_metadata = destination.with_suffix('.json')
     if destination.exists() or destination_metadata.exists():
         raise FileExistsError('Destination session or metadata already exists')
@@ -329,6 +380,13 @@ def import_session_pair(
                 raise
             finally:
                 lock.rmdir()
+            uid = metadata.get('id')
+            _record_imported_identity(
+                account_id=account_id,
+                database_path=database_path,
+                user_id=uid if isinstance(uid, int) and not isinstance(uid, bool) else None,
+                username=sidecar_username,
+            )
     return {'dc_id': dc, 'id': metadata.get('id'), 'dry_run': dry_run}
 
 
@@ -563,6 +621,7 @@ def _extract_tdata_zip(source: Path, target: Path) -> Path:
 async def import_session(
     source: Path, destination: Path, *, format: str = 'auto', metadata_path: Path | None = None,
     account_index: int | None = None, passcode: str | None = None, dry_run: bool = False,
+    account_id: str | None = None, database_path: Path | None = None,
 ) -> dict[str, object]:
     """Import a session offline; key validity and revocation cannot be checked offline."""
     import zipfile
@@ -581,7 +640,7 @@ async def import_session(
     if format == 'tdata':
         override_model = metadata.get('device_model') or metadata.get('device')
         if source.is_dir():
-            return await import_tdata(
+            result = await import_tdata(
                 source,
                 destination,
                 account_index=account_index,
@@ -589,16 +648,26 @@ async def import_session(
                 dry_run=dry_run,
                 device_model=override_model if isinstance(override_model, str) else None,
             )
-        with tempfile.TemporaryDirectory() as temporary:
-            extracted = _extract_tdata_zip(source, Path(temporary))
-            return await import_tdata(
-                extracted,
-                destination,
-                account_index=account_index,
-                passcode=passcode,
-                dry_run=dry_run,
-                device_model=override_model if isinstance(override_model, str) else None,
+        else:
+            with tempfile.TemporaryDirectory() as temporary:
+                extracted = _extract_tdata_zip(source, Path(temporary))
+                result = await import_tdata(
+                    extracted,
+                    destination,
+                    account_index=account_index,
+                    passcode=passcode,
+                    dry_run=dry_run,
+                    device_model=override_model if isinstance(override_model, str) else None,
+                )
+        if not dry_run:
+            uid = result.get('id')
+            _record_imported_identity(
+                account_id=account_id,
+                database_path=database_path,
+                user_id=uid if isinstance(uid, int) and not isinstance(uid, bool) else None,
+                username=metadata.get('username') if isinstance(metadata.get('username'), str) else None,
             )
+        return result
     if format == 'auth-key':
         if source.suffix.lower() == '.json':
             data = _input_json(source)
@@ -612,7 +681,17 @@ async def import_session(
         for field in ('dc_id', 'user_id', 'server_address', 'port', 'test_mode'):
             if field not in data and field in metadata:
                 data[field] = metadata[field]
-        return _convert_key(data, {**data, **metadata}, destination, dry_run)
+        result = _convert_key(data, {**data, **metadata}, destination, dry_run)
+        if not dry_run:
+            uid = result.get('id')
+            raw_uname = data.get('username') or metadata.get('username')
+            _record_imported_identity(
+                account_id=account_id,
+                database_path=database_path,
+                user_id=uid if isinstance(uid, int) and not isinstance(uid, bool) else None,
+                username=raw_uname if isinstance(raw_uname, str) else None,
+            )
+        return result
     source = session_file_path(source)
     with tempfile.TemporaryDirectory() as temporary:
         snapshot = Path(temporary) / 'source.session'
@@ -620,10 +699,26 @@ async def import_session(
         detected = _sqlite_format(snapshot)
         selected = detected if format == 'session' else format
         if selected == 'telethon':
-            return import_session_pair(source, destination, metadata_path=metadata_path, dry_run=dry_run)
+            return import_session_pair(
+                source,
+                destination,
+                metadata_path=metadata_path,
+                dry_run=dry_run,
+                account_id=account_id,
+                database_path=database_path,
+            )
         if detected != 'pyrogram':
             raise ValueError('Invalid Pyrogram session schema')
         if metadata_path is None and source.with_suffix('.json').exists():
             metadata = _input_json(source.with_suffix('.json'))
         data, profile = _pyrogram_data(snapshot, metadata)
-        return _convert_key(data, profile, destination, dry_run)
+        result = _convert_key(data, profile, destination, dry_run)
+        if not dry_run:
+            uid = result.get('id')
+            _record_imported_identity(
+                account_id=account_id,
+                database_path=database_path,
+                user_id=uid if isinstance(uid, int) and not isinstance(uid, bool) else None,
+                username=metadata.get('username') if isinstance(metadata.get('username'), str) else None,
+            )
+        return result

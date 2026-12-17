@@ -83,7 +83,10 @@ from telegram_assistant.persistence.folder_cache import FolderMembershipCache
 from telegram_assistant.persistence.rate_gate import RateGateStore
 from telegram_assistant.persistence.store import OperationStore
 from telegram_assistant.plugins import build_registry
-from telegram_assistant.telegram_client.accounts import has_account_registry
+from telegram_assistant.telegram_client.accounts import (
+    collect_sibling_protected_accounts,
+    has_account_registry,
+)
 from telegram_assistant.telegram_client.session import (
     TelethonSessionManager,
 )
@@ -789,10 +792,19 @@ def create_app(
     # invokes `create_app()` with no arguments, and without this the service
     # would come up permanently unauthorized. Tests inject their own manager
     # (or explicitly pass None to opt out).
+    background_tasks: set[asyncio.Task[object]] = set()
+    db_path_for_state = (
+        database_path if database_path is not None else default_database_path(config)
+    )
+
     auto_constructed_manager = False
     if session_manager is None and not has_account_registry(config):
         try:
-            session_manager = TelethonSessionManager(config.telegram)
+            session_manager = TelethonSessionManager(
+                config.telegram,
+                account_id=config.account_id,
+                database_path=db_path_for_state,
+            )
             auto_constructed_manager = not config.watcher.enabled
         except Exception:
             session_manager = None
@@ -901,7 +913,16 @@ def create_app(
                     runtime = getattr(app.state, "account_runtime", None)
                     if runtime is not None and (has_account_registry(new_config) or has_account_registry(runtime.registry.config) or new_config.roles or runtime.registry.config.roles or new_config.watcher.enabled or runtime.registry.config.watcher.enabled):
                         runtime.invalidate(new_config)
-                    app.state.plugin_registry = build_registry(new_config)
+                    app.state.plugin_registry = build_registry(
+                        new_config,
+                        background_tasks=app.state.background_tasks,
+                    )
+                    app.state.extra_protected_accounts = collect_sibling_protected_accounts(
+                        new_config,
+                        database_path
+                        if database_path is not None
+                        else default_database_path(new_config),
+                    )
                     # Access rules (including folder targets) may have changed;
                     # drop the persistent membership cache so the next gated op
                     # rebuilds it under the new policy instead of serving a map
@@ -948,6 +969,27 @@ def create_app(
                     app.state.config_watcher = None
 
         lifespan = _with_config_watcher
+
+    inner_bg_lifespan = lifespan
+
+    @asynccontextmanager
+    async def _with_background_tasks(app: FastAPI) -> AsyncIterator[None]:
+        try:
+            if inner_bg_lifespan is not None:
+                async with inner_bg_lifespan(app):
+                    yield
+            else:
+                yield
+        finally:
+            tasks = getattr(app.state, "background_tasks", set())
+            pending = [t for t in list(tasks) if not t.done()]
+            if pending:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            tasks.clear()
+
+    lifespan = _with_background_tasks
 
     if not _account_child:
         resource_lifespan = lifespan
@@ -1003,7 +1045,11 @@ def create_app(
     # the old or the new config, never a partially-applied one.
     app.state.config_lock = threading.Lock()
     app.state.config_watcher = None
-    app.state.plugin_registry = build_registry(config)
+    app.state.background_tasks = background_tasks
+    app.state.plugin_registry = build_registry(config, background_tasks=background_tasks)
+    app.state.extra_protected_accounts = collect_sibling_protected_accounts(
+        config, db_path_for_state
+    )
     # One registry per server process, reachable from HTTP/MCP via app.state.
     # Tracks the ids this process has sent so the session-limited delete op
     # (Tasks 6/7) can recognise them; cleared on restart.

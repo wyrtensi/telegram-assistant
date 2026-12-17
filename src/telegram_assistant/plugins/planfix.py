@@ -43,9 +43,14 @@ class PlanfixPlugin:
         config: PlanfixPluginConfig,
         *,
         sleep: SleepFn | None = None,
+        background_tasks: set[asyncio.Task[Any]] | None = None,
     ) -> None:
         self._config = config
         self._sleep = sleep
+        self._background_tasks = background_tasks
+
+    def set_background_tasks(self, tasks: set[asyncio.Task[Any]] | None) -> None:
+        self._background_tasks = tasks
 
     def _bot_handle(self) -> str:
         return self._config.bot_username.lstrip("@").lower()
@@ -116,13 +121,22 @@ class PlanfixPlugin:
         # when enabled. Any failure is recorded in `skipped` and never fails
         # the create — the chat already exists and this is purely cosmetic.
         if self._config.cleanup_messages and task_message_id is not None:
-            await self._cleanup_messages(
-                backend=backend,
-                chat_id=chat_id,
-                task_message_id=task_message_id,
-                wait_seconds=self._config.task_reply_wait_seconds,
-                skipped=skipped,
-            )
+            cleanup_delay = float(getattr(self._config, "cleanup_delay_seconds", 0.0) or 0.0)
+            if self._background_tasks is not None and cleanup_delay > 0.0:
+                self._schedule_cleanup(
+                    backend=backend,
+                    chat_id=chat_id,
+                    task_message_id=task_message_id,
+                    wait_seconds=self._config.task_reply_wait_seconds,
+                )
+            else:
+                await self._cleanup_messages(
+                    backend=backend,
+                    chat_id=chat_id,
+                    task_message_id=task_message_id,
+                    wait_seconds=self._config.task_reply_wait_seconds,
+                    skipped=skipped,
+                )
         return True
 
     async def after_topic_create(
@@ -168,17 +182,67 @@ class PlanfixPlugin:
             return False
 
         if self._config.cleanup_messages and task_message_id is not None:
-            await self._cleanup_messages(
-                backend=backend,
-                chat_id=chat_id,
-                task_message_id=task_message_id,
-                wait_seconds=self._config.task_reply_wait_seconds,
-                skipped=skipped,
-                topic_id=topic_id,
-            )
+            cleanup_delay = float(getattr(self._config, "cleanup_delay_seconds", 0.0) or 0.0)
+            if self._background_tasks is not None and cleanup_delay > 0.0:
+                self._schedule_cleanup(
+                    backend=backend,
+                    chat_id=chat_id,
+                    task_message_id=task_message_id,
+                    wait_seconds=self._config.task_reply_wait_seconds,
+                    topic_id=topic_id,
+                )
+            else:
+                await self._cleanup_messages(
+                    backend=backend,
+                    chat_id=chat_id,
+                    task_message_id=task_message_id,
+                    wait_seconds=self._config.task_reply_wait_seconds,
+                    skipped=skipped,
+                    topic_id=topic_id,
+                )
         return True
 
     # -- Cleanup ----------------------------------------------------------
+
+    def _schedule_cleanup(
+        self,
+        *,
+        backend: Any,
+        chat_id: int,
+        task_message_id: int,
+        wait_seconds: int,
+        topic_id: int | None = None,
+    ) -> None:
+        assert self._background_tasks is not None
+        tasks = self._background_tasks
+        bg_skipped: list[dict[str, Any]] = []
+        task = asyncio.create_task(
+            self._cleanup_messages(
+                backend=backend,
+                chat_id=chat_id,
+                task_message_id=task_message_id,
+                wait_seconds=wait_seconds,
+                skipped=bg_skipped,
+                topic_id=topic_id,
+            )
+        )
+        tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning(
+                    "planfix background cleanup failed",
+                    chat_id=chat_id,
+                    topic_id=topic_id,
+                    task_message_id=task_message_id,
+                    error=str(exc),
+                )
+
+        task.add_done_callback(_on_done)
 
     async def _cleanup_messages(
         self,

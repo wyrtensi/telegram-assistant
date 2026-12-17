@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
@@ -189,6 +190,24 @@ def _build_group_pacer(request: Request) -> Pacer | None:
         jitter_ratio=jitter_ratio,
         hourly_limit=hourly_limit,
         daily_limit=daily_limit,
+        max_inline_wait_seconds=10.0,
+    )
+
+
+def translate_rate_limited_error(exc: FloodWaitError) -> HTTPException:
+    """Translate FloodWaitError / PacedFloodWaitError to HTTP 429 with Retry-After."""
+    retry_after = getattr(exc, "retry_after_seconds", None)
+    seconds = float(
+        retry_after if retry_after is not None else (getattr(exc, "seconds", 0.0) or 0.0)
+    )
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail={
+            "error": "rate_limited",
+            "retry_after_seconds": seconds,
+            "detail": str(exc),
+        },
+        headers={"Retry-After": str(max(1, math.ceil(seconds)))},
     )
 
 
@@ -437,6 +456,8 @@ def build_router() -> APIRouter:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
             raise translated from exc
+        except FloodWaitError as exc:
+            raise translate_rate_limited_error(exc) from exc
         except GroupCreatePending as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
