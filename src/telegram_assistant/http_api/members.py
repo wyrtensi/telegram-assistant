@@ -308,6 +308,8 @@ def _build_member_pacer(request: Request) -> Pacer | None:
     min_interval = float(getattr(tg, "invite_min_interval_seconds", 0.0) or 0.0)
     daily_limit = int(getattr(tg, "invite_daily_limit", 0) or 0)
     jitter_ratio = float(getattr(tg, "pacing_jitter_ratio", 0.0) or 0.0)
+    raw_inline = getattr(tg, "http_max_inline_wait_seconds", 10.0)
+    max_inline_wait = 10.0 if raw_inline is None else float(raw_inline)
     if min_interval <= 0.0 and daily_limit <= 0:
         return None
     rate_gate = getattr(request.app.state, "rate_gate_store", None)
@@ -316,7 +318,7 @@ def _build_member_pacer(request: Request) -> Pacer | None:
         min_interval_seconds=min_interval,
         jitter_ratio=jitter_ratio,
         daily_limit=daily_limit,
-        max_inline_wait_seconds=10.0,
+        max_inline_wait_seconds=max_inline_wait,
     )
 
 

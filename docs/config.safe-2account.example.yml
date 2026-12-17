@@ -51,6 +51,7 @@ telegram: &base_telegram
   ttl_min_interval_seconds: 5.0                  # Shared SQLite gate between SetHistoryTTL calls
   ttl_max_flood_wait_seconds: 3600.0
   ttl_max_flood_wait_retries: 5
+  http_max_inline_wait_seconds: 10.0             # Waits <= 10s run inline; longer waits return 429 Retry-After to queue
   auto_post_login: true
   tz_offset: 10800                               # Seconds from UTC (e.g. +3h=10800); match each proxy's timezone
 

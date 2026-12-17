@@ -734,3 +734,42 @@ def test_dynamic_sibling_protection_and_safe_template_defaults(
         assert tmpl.telegram.group_create_daily_limit == 20
         assert tmpl.telegram.invite_min_interval_seconds == 5.0
         assert tmpl.telegram.invite_daily_limit == 50
+        assert tmpl.telegram.http_max_inline_wait_seconds == 10.0
+
+
+def test_http_max_inline_wait_seconds_configurable_across_all_http_pacers(
+    minimal_config_yaml: str, tmp_path: Path
+) -> None:
+    from telegram_assistant.http_api.chats import _build_ttl_pacer
+    from telegram_assistant.http_api.groups import _build_group_pacer
+    from telegram_assistant.http_api.invites import _build_invite_pacer
+    from telegram_assistant.http_api.members import _build_member_pacer
+
+    for target_wait in (2.5, 0.0):
+        raw = yaml.safe_load(minimal_config_yaml)
+        raw["telegram"].update(
+            {
+                "group_create_min_interval_seconds": 60.0,
+                "invite_min_interval_seconds": 5.0,
+                "ttl_min_interval_seconds": 5.0,
+                "http_max_inline_wait_seconds": target_wait,
+            }
+        )
+        cfg = load_config_from_text(yaml.safe_dump(raw))
+        req = SimpleNamespace(
+            app=SimpleNamespace(
+                state=SimpleNamespace(
+                    config=cfg,
+                    rate_gate_store=RateGateStore(tmp_path / f"gate_{target_wait}.db"),
+                )
+            )
+        )
+        for builder in (
+            _build_group_pacer,
+            _build_member_pacer,
+            _build_invite_pacer,
+            _build_ttl_pacer,
+        ):
+            pacer = builder(req)  # type: ignore[arg-type]
+            assert pacer is not None
+            assert pacer._max_inline_wait == target_wait

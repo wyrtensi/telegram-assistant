@@ -154,6 +154,8 @@ def _build_ttl_pacer(request: Request) -> Pacer | None:
     max_wait = float(getattr(tg, "ttl_max_flood_wait_seconds", 3600.0) or 3600.0)
     retries = int(getattr(tg, "ttl_max_flood_wait_retries", 5) or 5)
     jitter_ratio = float(getattr(tg, "pacing_jitter_ratio", 0.0) or 0.0)
+    raw_inline = getattr(tg, "http_max_inline_wait_seconds", 10.0)
+    max_inline_wait = 10.0 if raw_inline is None else float(raw_inline)
     rate_gate = getattr(request.app.state, "rate_gate_store", None)
     return Pacer(
         rate_gate,
@@ -161,7 +163,7 @@ def _build_ttl_pacer(request: Request) -> Pacer | None:
         max_flood_wait_seconds=max_wait,
         max_flood_wait_retries=retries,
         jitter_ratio=jitter_ratio,
-        max_inline_wait_seconds=10.0,
+        max_inline_wait_seconds=max_inline_wait,
     )
 
 

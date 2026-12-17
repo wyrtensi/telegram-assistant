@@ -321,6 +321,7 @@ class TelegramConfig(BaseModel):
     invite_daily_limit: int = Field(default=0, ge=0)
     peer_flood_quarantine_seconds: int = Field(default=86400, ge=60)
     flood_sleep_threshold: int = Field(default=10, ge=0, le=300)
+    http_max_inline_wait_seconds: float = Field(default=10.0, ge=0.0, le=300.0)
     allow_remote_invite_join: bool = False
     auto_post_login: bool = True
     tz_offset: int | None = None

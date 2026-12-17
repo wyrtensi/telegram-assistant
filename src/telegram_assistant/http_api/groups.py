@@ -183,6 +183,8 @@ def _build_group_pacer(request: Request) -> Pacer | None:
     hourly_limit = int(getattr(tg, "group_create_hourly_limit", 0) or 0)
     daily_limit = int(getattr(tg, "group_create_daily_limit", 0) or 0)
     jitter_ratio = float(getattr(tg, "pacing_jitter_ratio", 0.0) or 0.0)
+    raw_inline = getattr(tg, "http_max_inline_wait_seconds", 10.0)
+    max_inline_wait = 10.0 if raw_inline is None else float(raw_inline)
     if min_interval <= 0.0 and hourly_limit <= 0 and daily_limit <= 0:
         return None
     rate_gate = getattr(request.app.state, "rate_gate_store", None)
@@ -192,7 +194,7 @@ def _build_group_pacer(request: Request) -> Pacer | None:
         jitter_ratio=jitter_ratio,
         hourly_limit=hourly_limit,
         daily_limit=daily_limit,
-        max_inline_wait_seconds=10.0,
+        max_inline_wait_seconds=max_inline_wait,
     )
 
 
