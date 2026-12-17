@@ -483,8 +483,10 @@ async def test_multi_active_worker_sleeps_through_expiring_quarantine_and_resume
         get_manager=lambda _k: mgr,
     )
 
-    # Record an expiring quarantine lasting ~0.18s.
-    until_ts = time.time() + 0.18
+    # Pre-initialize SQLite schema and record an expiring quarantine with enough
+    # margin for slower Windows CI startup so the quarantined state is observed reliably.
+    WatcherStore(db_path)
+    until_ts = time.time() + 1.2
     registry.record_quarantine("acc1", "peer_flood", until_ts, database_path=db_path)
 
     supervisor = WatcherSupervisor(config, runtime, db_path)
@@ -495,7 +497,8 @@ async def test_multi_active_worker_sleeps_through_expiring_quarantine_and_resume
             lambda: any(
                 w["status"] == "quarantined" and w["health_state"] == "degraded"
                 for w in supervisor.store.status()["watchers"]
-            )
+            ),
+            timeout=6.0,
         )
         assert not supervisor._worker_tasks["acc1"].done()
         assert get_client_calls == 0
@@ -506,7 +509,7 @@ async def test_multi_active_worker_sleeps_through_expiring_quarantine_and_resume
                 w["status"] == "running" and w["health_state"] == "healthy"
                 for w in supervisor.store.status()["watchers"]
             ),
-            timeout=3.0,
+            timeout=6.0,
         )
         assert get_client_calls >= 1
         assert len(client.handlers) == 3
